@@ -183,6 +183,40 @@ setTimeout(async () => {
   try { logChk.onchange(); } catch (e) { logOk = false; errors.push('logChk: ' + e.message); }
   check('对数坐标切换无异常', logOk);
   logChk.checked = false; try { logChk.onchange(); } catch (e) { logOk = false; }
+  // 复选框（对数坐标/避险/长历史）曾被 label.rf input{width:150px} 误撑成 150px, 导致标签文字离方框很远
+  check('复选框宽度不再继承 150px(与标签紧邻)', ['logChk', 'riskOffChk', 'extChk'].every(id => {
+    const w = window.getComputedStyle(document.getElementById(id)).width;
+    return w !== '150px';
+  }), ['logChk', 'riskOffChk', 'extChk'].map(id => id + ':' + window.getComputedStyle(document.getElementById(id)).width).join(','));
+  // 控制栏三行结构: 第1行时间区间 / 第2行策略参数 / 第3行无风险利率+对数坐标+长历史
+  check('控制栏分为三行且控件归属正确', (() => {
+    const rows = Array.from(document.querySelectorAll('.controls > .ctrl-row'));
+    if (rows.length !== 3) return false;
+    const inRow = (row, sel) => !!rows[row] && !!rows[row].querySelector(sel);
+    const row1ok = inRow(0, '#btnAll') && inRow(0, '.quick-range[data-years="5"]') && inRow(0, '#yearSel') && inRow(0, '#qSel') && inRow(0, '#customStart') && inRow(0, '#customEnd');
+    const row2ok = ['#wdSel', '#lbSel', '#volSel', '#riskOffChk', '#costSel'].every(s => inRow(1, s));
+    const row3ok = ['#rfSlider', '#rfLabel', '#logChk', '#extChk'].every(s => inRow(2, s));
+    const noLeak = !inRow(0, '#wdSel') && !inRow(1, '#logChk') && !inRow(2, '#btnAll') && !inRow(1, '#rfSlider');
+    return row1ok && row2ok && row3ok && noLeak;
+  })());
+
+  // 避险锁定提示: 波动率目标开启时复选框禁用, 且必须给出可见文字说明 + 悬停提示; 关闭波动率目标后解锁并隐藏提示
+  const roChk0 = document.getElementById('riskOffChk'), roHint0 = document.getElementById('roHint'), roLb0 = document.getElementById('riskOffLb');
+  check('波动率目标开启时避险锁定并显示原因提示', (() => {
+    const volSel0 = document.getElementById('volSel');
+    const onNow = +volSel0.value > 0;
+    if (!onNow) { volSel0.value = '0.18'; volSel0.onchange(); }
+    const locked = document.getElementById('volSel').value === '0.18' && roChk0.checked && roChk0.disabled &&
+      roHint0.classList.contains('show') && roHint0.textContent.includes('波动率目标') && roLb0.title.includes('波动率目标');
+    document.getElementById('volSel').value = '';
+    document.getElementById('volSel').onchange();
+    const unlocked = !roChk0.disabled && !roHint0.classList.contains('show') && roLb0.title === '';
+    document.getElementById('volSel').value = '0.18';
+    document.getElementById('volSel').onchange();
+    const relocked = roChk0.checked && roChk0.disabled && roHint0.classList.contains('show');
+    return locked && unlocked && relocked;
+  })());
+  document.getElementById('btnAll').onclick();
 
   // 9. 交互: 回到全部区间
   document.getElementById('btnAll').onclick();
@@ -218,7 +252,7 @@ setTimeout(async () => {
   }
   const fakeDates = weekdays('2013-05-15', EXPmockEnd);
   const fakeSeries = {};
-  ['sh513100','sh511260','sh518850','sh510300'].forEach(sym => {
+  ['sh513100','sh511260','sh518850','sh510300','sh513500'].forEach(sym => {
     // 行格式与真实接口一致: [日期, 开, 收, 高, 低, 量], 收盘价在下标2
     fakeSeries[sym] = fakeDates.map((d, i) => [d, '1', String(1 + i * 0.001), '1', '1', '1000']);
   });
@@ -238,6 +272,22 @@ setTimeout(async () => {
     dates: fakeDates, closes: fakeSeries[sym].map(r => parseFloat(r[2])),
   }));
   const EXPmockStart = RotationEngine.runBacktest(mockEtfs, PRO_OPTS).dates[0];
+  // 对比基准 513500 必须在刷新时一起更新(只刷 4 只轮动标的会让它在数据末日之后被前向填充成
+  // 水平线, 对比表/年度图/净值图里这条线全部失真)。这里用假接口数据独立复算对比行的期望值。
+  const cmpRefMetrics = (cmpObj) => {
+    const btc = RotationEngine.runBacktest(mockEtfs, Object.assign({}, PRO_OPTS, { compare: cmpObj }));
+    return RotationEngine.computeMetrics(
+      { dates: btc.dates, nav: btc.compare[0], holding: [], switches: [] },
+      { rf: 0.02, i0: btc.compareStart[0], i1: btc.dates.length - 1 });
+  };
+  const mockCmpRef = { code: '513500', label: '标普500ETF', symbol: 'sh513500', dates: fakeDates,
+    closes: fakeSeries['sh513500'].map(r => parseFloat(r[2])) };
+  const EXPmockCmpTotal = fmtSigned(cmpRefMetrics(mockCmpRef).total);
+  const cmpRowTotal = (doc, code) => {
+    const tr = Array.from(doc.querySelectorAll('#cmpTable tr'))
+      .find(tr => tr.children[0] && tr.children[0].textContent.includes(code));
+    return tr && tr.children[1] ? tr.children[1].textContent : null;
+  };
   let refreshErr = null;
   try {
     btnRefresh.disabled = false;
@@ -274,6 +324,18 @@ setTimeout(async () => {
     const c = JSON.parse(cachedRaw);
     return c.dividends && c.dividends['510300'].length >= 6 && c.dividends['511260'].length >= 5;
   })());
+  // —— 对比基准 513500 的刷新(防回归: 旧版只刷 4 只轮动标的, 513500 停在 10-19 被前向填充成水平线)
+  check('刷新后对比基准513500同步更新(对比表标普500行=按新数据复算值)', (() => {
+    const got = cmpRowTotal(document, '513500');
+    return got === EXPmockCmpTotal && got !== EXP.total;
+  })(), cmpRowTotal(document, '513500') + ' vs 期望 ' + EXPmockCmpTotal);
+  check('刷新后缓存里的对比基准末日=最近交易日', (() => {
+    if (!cachedRaw) return false;
+    const c = JSON.parse(cachedRaw);
+    return !!(c.compare && c.compare.dates && c.compare.dates.length > 500
+      && c.compare.dates[c.compare.dates.length - 1] === EXPmockEnd
+      && c.compare.closes.length === c.compare.dates.length);
+  })());
 
   // 11b. 二次打开: 启动时自动加载比内嵌数据新的缓存
   const dom2 = new JSDOM(html, {
@@ -294,6 +356,9 @@ setTimeout(async () => {
     d2ok = d2sub.includes('回测区间 ' + EXPmockStart) && d2status.includes('已加载浏览器缓存数据（截至 ' + EXPmockEnd + '）');
   } catch (e) { d2ok = false; }
   check('二次打开自动加载缓存并提示', d2ok, d2sub + ' | ' + d2status);
+  check('二次打开加载缓存后对比基准同样是新数据(非旧末日水平线)',
+    cmpRowTotal(dom2.window.document, '513500') === EXPmockCmpTotal,
+    cmpRowTotal(dom2.window.document, '513500') + ' vs 期望 ' + EXPmockCmpTotal);
 
   // 12. 刷新按钮: 失败路径保留原数据
   window.__wbJsonpImpl = () => Promise.reject(new Error('模拟断网'));
@@ -340,6 +405,45 @@ setTimeout(async () => {
   check('结束超界后副标题数据截至=数据末日', document.getElementById('subtitle').textContent.includes('数据截至 ' + EXPmockEnd),
     document.getElementById('subtitle').textContent);
 
+  // 13b. 快速区间按钮: 近一年 / 近两年 / 近三年 / 近五年 / 近十年
+  const qbs = Array.from(document.querySelectorAll('.controls button.quick-range'));
+  check('快速区间按钮5个且文案正确',
+    qbs.length === 5 && qbs.map(b => b.textContent.trim()).join('/') === '近一年/近两年/近三年/近五年/近十年',
+    qbs.map(b => b.textContent.trim()).join('/'));
+  const recentStartFor = (end, years) => {
+    const y = +end.slice(0, 4) - years, m = +end.slice(5, 7), d = +end.slice(8, 10);
+    let dt = new Date(y, m - 1, d);
+    if (dt.getMonth() !== m - 1) dt = new Date(y, m, 0);
+    return dt.getFullYear() + '-' + ('0' + (dt.getMonth() + 1)).slice(-2) + '-' + ('0' + dt.getDate()).slice(-2);
+  };
+  // 注意: 此处页面数据已被第 11 步的刷新替换为 mockEtfs(假数据), 期望值须按 mock 数据的回测日历推导
+  const MOCKbtDates = RotationEngine.runBacktest(mockEtfs, PRO_OPTS).dates;
+  const endD = MOCKbtDates[MOCKbtDates.length - 1];
+  const expRecentDays = n => MOCKbtDates.filter(d => d >= recentStartFor(endD, n)).length;
+  qbs[0].onclick();
+  const r1cards = collectCards();
+  check('近一年窗口交易日数=按末日倒推1年', +r1cards['交易日数'] === expRecentDays(1),
+    r1cards['交易日数'] + ' vs ' + expRecentDays(1));
+  check('近一年按钮高亮且年/季下拉复位',
+    qbs[0].classList.contains('active') && yearSel.value === '' && qSel.value === '',
+    qbs[0].className + '/' + yearSel.value + '/' + qSel.value);
+  check('近一年选择已写入偏好存储', (() => {
+    const p = JSON.parse(window.localStorage.getItem('etfRotationWindowV1'));
+    return p && p.type === 'recent' && p.y === 1;
+  })(), window.localStorage.getItem('etfRotationWindowV1'));
+  const daysByN = {};
+  [1, 2, 3, 5, 10].forEach((n, i) => { qbs[i].onclick(); daysByN[n] = +collectCards()['交易日数']; });
+  check('近N年窗口天数与引擎日历一致且随N单调不减',
+    [1, 2, 3, 5, 10].every(n => daysByN[n] === expRecentDays(n)) &&
+    daysByN[1] <= daysByN[2] && daysByN[2] <= daysByN[3] && daysByN[3] <= daysByN[5] && daysByN[5] <= daysByN[10],
+    JSON.stringify(daysByN));
+  check('近十年窗口=按末日倒推10年(数据不足十年时自动收敛到全部区间)',
+    daysByN[10] === expRecentDays(10) && (expRecentDays(10) === MOCKbtDates.length) === (recentStartFor(endD, 10) <= MOCKbtDates[0]),
+    daysByN[10] + ' vs ' + expRecentDays(10) + ' / 全部 ' + MOCKbtDates.length);
+  yearSel.value = 'y2022'; yearSel.onchange();
+  check('切到按年查看后快速区间按钮取消高亮', document.querySelectorAll('.controls button.quick-range.active').length === 0);
+  document.getElementById('btnAll').onclick();
+
   // 14. 下次打开自动恢复上次所选区间(年/季/自定义)
   function freshDom(url, preSetup, allowAutoRefresh) {
     return new JSDOM(html, {
@@ -374,6 +478,18 @@ setTimeout(async () => {
     d4.getElementById('customStart').value === '2022-03-01' && d4.getElementById('customEnd').value === '2022-06-30'
       && +d4cards['交易日数'] <= 85,
     d4.getElementById('customStart').value + '~' + d4.getElementById('customEnd').value + '/' + d4cards['交易日数']);
+  const domRecent = freshDom('http://localhost/etf-recent.html',
+    w => w.localStorage.setItem('etfRotationWindowV1', JSON.stringify({ type: 'recent', y: 2 })));
+  await new Promise(r => setTimeout(r, 500));
+  const dRecent = domRecent.window.document;
+  const dRecentCards = {};
+  dRecent.querySelectorAll('#metricCards .metric').forEach(m => { dRecentCards[m.querySelector('.k').textContent] = m.querySelector('.v').textContent; });
+  // 新开页面用的是内嵌真实数据(未被刷新替换), 期望窗口按 EXPbt 日历推导
+  const expRecentExp2 = EXPbt.dates.filter(d => d >= recentStartFor(EXPbt.dates[EXPbt.dates.length - 1], 2)).length;
+  check('重开自动恢复近N年选择(近两年)', (() => {
+    const b = dRecent.querySelector('.controls .quick-range[data-years="2"]');
+    return !!b && b.classList.contains('active') && +dRecentCards['交易日数'] === expRecentExp2;
+  })(), (dRecent.querySelector('.quick-range.active') || {}).textContent + '/' + dRecentCards['交易日数'] + ' vs ' + expRecentExp2);
   const dom5 = freshDom('http://localhost/etf5.html',
     w => w.localStorage.setItem('etfRotationWindowV1', '不是JSON'));   // 坏数据兜底
   await new Promise(r => setTimeout(r, 500));
@@ -461,6 +577,62 @@ setTimeout(async () => {
     const day = new Date(s + 'T00:00:00').getDay();
     return /^\d{4}-\d{2}-\d{2}$/.test(s) && day !== 0 && day !== 6 && s <= new Date().toISOString().slice(0, 10);
   })(), dom.window.__rotationAuto.latestExpected());
+
+  // 15b. 过期对比基准的守卫与自愈
+  // 旧版刷新不抓 513500(或抓到后写进旧缓存): 缓存里 compare 停在 2026-10-19, 而轮动数据已到 EXPmockEnd。
+  // 规则: 这种落后超过容忍天数的缓存基准必须拒绝采用(用内嵌版本), 并让 shouldAutoRefresh() 判定为
+  // "需要更新", 由自动更新自愈 —— 否则水平线会一直画下去。
+  const staleCache = JSON.parse(cachedRaw);
+  const cutAt = Math.max(1, staleCache.compare.dates.indexOf('2026-10-19') + 1);
+  staleCache.compare = {
+    code: staleCache.compare.code, label: staleCache.compare.label, symbol: staleCache.compare.symbol,
+    dates: staleCache.compare.dates.slice(0, cutAt), closes: staleCache.compare.closes.slice(0, cutAt),
+  };
+  const EXPembeddedCmpTotal = fmtSigned(cmpRefMetrics(ETF_DATA.compare).total);
+  const EXPstaleCmpTotal = fmtSigned(cmpRefMetrics(staleCache.compare).total);
+  check('(假数据有效性) 过期对比基准算出的值与内嵌基准不同', EXPembeddedCmpTotal !== EXPstaleCmpTotal,
+    EXPembeddedCmpTotal + ' / ' + EXPstaleCmpTotal);
+  const domStale = freshDom('http://localhost/etf8.html', w => {
+    w.localStorage.setItem('etfRotationCacheV2', JSON.stringify(staleCache));
+  });
+  await new Promise(r => setTimeout(r, 500));
+  const ds = domStale.window.document;
+  check('缓存里的过期对比基准被拒绝(仍用内嵌版本)',
+    cmpRowTotal(ds, '513500') === EXPembeddedCmpTotal && cmpRowTotal(ds, '513500') !== EXPstaleCmpTotal,
+    cmpRowTotal(ds, '513500') + ' vs 内嵌 ' + EXPembeddedCmpTotal + ' / 过期 ' + EXPstaleCmpTotal);
+  const embCmpLast = (ETF_DATA.compare && ETF_DATA.compare.dates)
+    ? ETF_DATA.compare.dates[ETF_DATA.compare.dates.length - 1] : '';
+  if (embCmpLast < EXPmockEnd) {
+    // 内嵌数据落后于最近交易日(常规状态): 过期缓存基准被拒绝后, 页面仍提示落后并由自动更新自愈
+    check('对比基准落后时给出提示(未自动更新时)',
+      ds.getElementById('refreshStatus').textContent.includes('对比基准落后'),
+      ds.getElementById('refreshStatus').textContent);
+    // 允许自动更新时: 数据末日已是最新(EXPmockEnd), 但对比基准落后 → 仍应触发一次自动更新自愈
+    const domSelf = freshDom('http://localhost/etf9.html', w => {
+      w.__wbJsonpImpl = makeMockJsonp();
+      w.localStorage.setItem('etfRotationCacheV2', JSON.stringify(staleCache));
+    }, true);
+    await new Promise(r => setTimeout(r, 1800));
+    const dsf = domSelf.window.document;
+    check('对比基准落后时自动更新自愈并提示', dsf.getElementById('refreshStatus').textContent.startsWith('✓ 已自动更新至'),
+      dsf.getElementById('refreshStatus').textContent);
+    check('自愈后对比基准同步到最新(对比表标普500行=复算值)', cmpRowTotal(dsf, '513500') === EXPmockCmpTotal,
+      cmpRowTotal(dsf, '513500') + ' vs 期望 ' + EXPmockCmpTotal);
+    check('自愈后缓存里的对比基准末日=最近交易日', (() => {
+      const raw = domSelf.window.localStorage.getItem('etfRotationCacheV2');
+      if (!raw) return false;
+      const c = JSON.parse(raw);
+      return !!(c.compare && c.compare.dates[c.compare.dates.length - 1] === EXPmockEnd);
+    })());
+  } else {
+    // 内嵌数据已是最新: 过期缓存基准仍被拒绝, 页面直接使用最新内嵌基准, 不应再提示落后
+    check('内嵌基准已最新: 拒绝过期缓存基准后不误报落后',
+      !ds.getElementById('refreshStatus').textContent.includes('对比基准落后'),
+      ds.getElementById('refreshStatus').textContent);
+    check('内嵌基准已最新: 对比表标普500行=内嵌基准复算值',
+      cmpRowTotal(ds, '513500') === EXPembeddedCmpTotal,
+      cmpRowTotal(ds, '513500') + ' vs 内嵌 ' + EXPembeddedCmpTotal);
+  }
 
   // 16. 净值图: 鼠标压在曲线上时, 明细只列该条 —— 必须与画面"其余曲线淡出"严格一致
   //     ⚠️ 本节全部用真实鼠标移动(mousemove)驱动, 不用 dispatchAction 强制重渲染。
@@ -735,6 +907,121 @@ setTimeout(async () => {
   kit.move(6, 6); await new Promise(r => setTimeout(r, 80));
   kit.move(fx, fy); await new Promise(r => setTimeout(r, 140));
   check('重绘后明细仍按勾选过滤(剩 6 条)', kit.rows(kit.tip()) === 6, kit.rows(kit.tip()));
+
+  // 17. 本地服务模式(serve.py): Safari 等不支持 File System Access API 的环境, 通过
+  //     http://127.0.0.1:<port>/ 由小服务把刷新结果写回本地文件(含自动更新)。
+  //     这里启动真实的 serve.py + 临时目标文件, 并用 fetch 转发到真实服务, 端到端验证。
+  {
+    const { spawn } = require('child_process');
+    const httpLib = require('http'), netLib = require('net'), osLib = require('os'), pathLib = require('path');
+    const PYEXE = process.env.PYTHON || 'python3';
+    const srvDir = fs.mkdtempSync(pathLib.join(osLib.tmpdir(), 'prolocal-'));
+    const srvTarget = pathLib.join(srvDir, 'ETF动量轮动回测Pro.html');
+    fs.writeFileSync(srvTarget, html);
+    const localPort = await new Promise((resolve, reject) => {
+      const s = netLib.createServer();
+      s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+      s.on('error', reject);
+    });
+    const localReq = (method, p, headers, body) => new Promise((resolve, reject) => {
+      const r = httpLib.request({ host: '127.0.0.1', port: localPort, path: p, method, headers: headers || {} }, resp => {
+        const bufs = [];
+        resp.on('data', b => bufs.push(b));
+        resp.on('end', () => resolve({ status: resp.statusCode, body: Buffer.concat(bufs).toString('utf8') }));
+      });
+      r.on('error', reject);
+      if (body) r.write(body);
+      r.end();
+    });
+    let srv = null, srvOut = '';
+    try {
+      srv = spawn(PYEXE, [pathLib.join(__dirname, 'serve.py'), '--port', String(localPort)], {
+        env: Object.assign({}, process.env, { ROTATION_PRO_FILE: srvTarget }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      srv.stdout.on('data', d => { srvOut += d; });
+      srv.stderr.on('data', d => { srvOut += d; });
+      let ping = null;
+      for (let i = 0; i < 50 && !ping; i++) {
+        await new Promise(r => setTimeout(r, 100));
+        try {
+          const r = await localReq('GET', '/api/ping');
+          if (r.status === 200) ping = JSON.parse(r.body);
+        } catch (e) { /* 服务尚未就绪 */ }
+      }
+      check('本地服务启动并响应 /api/ping', !!(ping && ping.ok && ping.app === 'etf-rotation-pro'), ping ? JSON.stringify(ping) : srvOut.slice(0, 200));
+      const rootGet = await localReq('GET', '/');
+      check('本地服务 GET / 返回完整页面', rootGet.status === 200 && rootGet.body === html, rootGet.status + '/' + rootGet.body.length);
+      const badHost = await localReq('GET', '/api/ping', { Host: 'evil.example' });
+      check('本地服务拒绝非本机 Host(防 DNS rebinding)', badHost.status === 403, badHost.status);
+      const bigBody = html;
+      const noHdr = await localReq('POST', '/api/save', { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': String(Buffer.byteLength(bigBody)) }, bigBody);
+      check('本地服务拒绝缺少 X-Rotation-Save 头的写入', noHdr.status === 403, noHdr.status);
+      const badOrigin = await localReq('POST', '/api/save', {
+        'Content-Type': 'text/html; charset=utf-8', 'Content-Length': String(Buffer.byteLength(bigBody)),
+        'X-Rotation-Save': '1', 'Origin': 'http://evil.example',
+      }, bigBody);
+      check('本地服务拒绝跨站 Origin 写入', badOrigin.status === 403, badOrigin.status);
+      const tiny = await localReq('POST', '/api/save', {
+        'Content-Type': 'text/html; charset=utf-8', 'Content-Length': '10', 'X-Rotation-Save': '1',
+      }, '0123456789');
+      check('本地服务拒绝非完整网页(过小)', tiny.status === 400, tiny.status);
+
+      // 页面在本地服务模式下的真实路径: 打开时自动更新 → 写回文件; 再点"保存到本地" → 再次写回
+      const srvOrigin = 'http://127.0.0.1:' + localPort;
+      const domLocal = freshDom(srvOrigin + '/', w => {
+        w.fetch = (u, o) => {
+          const s = String(u);
+          if (s.indexOf('/appstock/') >= 0) {
+            // 模拟主主机 WAF 501 → 页面应回退到下一个主机(真实环境: proxy.finance 可用 / web.ifzq 可能 501)
+            if (s.indexOf('proxy.finance.qq.com') >= 0) return Promise.resolve(new Response('waf', { status: 501 }));
+            const m = s.match(/param=(sh\d+),day,,([^,]*),(\d+),(qfq)?$/);
+            if (!m) return Promise.reject(new Error('URL格式不符: ' + s));
+            const sym = m[1], end = m[2], count = +m[3], fq = m[4] || '';
+            const rows = fakeSeries[sym].filter(r => r[0] <= end).slice(-count);
+            const payload = { data: { [sym]: fq ? { qfqday: rows } : { day: rows } } };
+            return Promise.resolve(new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+          }
+          return fetch(new URL(s, srvOrigin + '/'), o);
+        };
+        w.__wbExpectedTradingDay = '2099-01-01';
+      }, true);
+      const dL = domLocal.window.document;
+      // 自动更新要顺序抓 5 条序列(每条回溯多页), 固定等待时间不可靠: 轮询到状态不再是"正在更新"
+      const waitLocalIdle = async (ms) => {
+        const t0 = Date.now();
+        while (Date.now() - t0 < ms) {
+          const t = dL.getElementById('refreshStatus').textContent;
+          if (t && !t.includes('正在')) return t;
+          await new Promise(r => setTimeout(r, 100));
+        }
+        return dL.getElementById('refreshStatus').textContent;
+      };
+      const stL = await waitLocalIdle(20000);
+      check('本地服务模式: 打开自动更新后直接写回本地文件并提示', stL.startsWith('✓ 已自动更新至') && stL.includes('已写回本地文件'), stL);
+      const savedAfterAuto = fs.readFileSync(srvTarget, 'utf8');
+      check('本地服务模式: 自动更新写入的文件含最新末日' + EXPmockEnd, savedAfterAuto.includes('"endDate":"' + EXPmockEnd + '"') && savedAfterAuto !== html,
+        'endDate=' + (savedAfterAuto.match(/"endDate":"([^"]+)"/) || [])[1]);
+      let bakList = fs.existsSync(pathLib.join(srvDir, '.backup')) ? fs.readdirSync(pathLib.join(srvDir, '.backup')) : [];
+      check('本地服务模式: 写回前已备份原文件且内容无损', bakList.length === 1 && fs.readFileSync(pathLib.join(srvDir, '.backup', bakList[0]), 'utf8') === html, bakList.join(','));
+      dL.getElementById('btnSave').onclick();
+      for (let i = 0; i < 100; i++) {
+        if (bakList.length >= 0 && fs.existsSync(pathLib.join(srvDir, '.backup')) && fs.readdirSync(pathLib.join(srvDir, '.backup')).length === 2) break;
+        await new Promise(r => setTimeout(r, 100));
+      }
+      check('本地服务模式: 点"保存到本地"直接写回(不依赖 showSaveFilePicker)',
+        dL.getElementById('refreshStatus').textContent.startsWith('✓ 已通过本地服务写回本地文件') && !domLocal.window.showSaveFilePicker,
+        dL.getElementById('refreshStatus').textContent);
+      bakList = fs.readdirSync(pathLib.join(srvDir, '.backup'));
+      check('本地服务模式: 再次写回又产生一份备份(第二次写入)', bakList.length === 2, bakList.length);
+      domLocal.window.close();
+    } catch (e) {
+      check('本地服务模式测试执行无异常', false, e && e.stack ? e.stack.split('\n')[0] : e);
+    } finally {
+      if (srv) { try { srv.kill('SIGTERM'); } catch (e) {} await new Promise(r => setTimeout(r, 200)); }
+      try { fs.rmSync(srvDir, { recursive: true, force: true }); } catch (e) {}
+    }
+  }
 
   console.log('\n结果: ' + pass + ' PASS, ' + fail + ' FAIL');
   if (errors.length) console.log('未捕获异常: ' + errors.join(' | '));

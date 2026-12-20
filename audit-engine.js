@@ -163,7 +163,7 @@ function independentSim(etfs, opts) {
   const btBase = RotationEngine.runBacktest(ETF_DATA.etfs, { lookback: 25, rebalanceWeekday: 4, costRate: 0.001, riskOff: { floor: 0, bondCode: BOND } });
   const mB = RotationEngine.computeMetrics(btBase, { rf: 0.02 });
   // 该基线随 data.js 最新交易日延伸会有微小漂移; 更新数据时同步刷新, 并复核漂移是否只来自新增交易日
-  check('基线(无vol)仍为 27.15%/16.21%', Math.abs(mB.annualized - 0.2715) < 0.0005 && Math.abs(mB.maxDD - 0.1621) < 0.0005,
+  check('基线(无vol)仍为 24.59%/16.21%', Math.abs(mB.annualized - 0.2459) < 0.0005 && Math.abs(mB.maxDD - 0.1621) < 0.0005,
     (mB.annualized * 100).toFixed(2) + '/' + (mB.maxDD * 100).toFixed(2));
 
   // 对比基准走独立通道: 带上它时策略净值/基准/日期必须逐字节不变

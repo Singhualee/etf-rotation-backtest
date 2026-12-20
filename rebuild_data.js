@@ -62,12 +62,24 @@ function splitDataJs(src) {
   return { base: JSON.parse(src.slice(start, end)), rest: src.slice(end) };
 }
 
+// 行情接口主机(按优先级): web.ifzq 偶尔返回 HTTP 501 的 WAF 拦截页(2026-12-20 实测),
+// proxy.finance 镜像同接口, 作为首选/兜底, 避免整次重建因单主机拦截而失败
+const KLINE_HOSTS = ['https://proxy.finance.qq.com/ifzqgtimg', 'https://web.ifzq.gtimg.cn'];
+
 async function fetchSeries(symbol, fq) {
   let all = [], end = todayStr();
   for (;;) {
-    const url = 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=' + symbol + ',day,,' + end + ',' + PAGE + ',' + fq;
-    const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-    const j = await r.json();
+    const path = '/appstock/app/fqkline/get?param=' + symbol + ',day,,' + end + ',' + PAGE + ',' + fq;
+    let j = null, lastErr = null;
+    for (const host of KLINE_HOSTS) {
+      try {
+        const r = await fetch(host + path, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        j = await r.json();
+        break;
+      } catch (e) { lastErr = e; }
+    }
+    if (!j) throw new Error('行情接口不可用(' + symbol + '): ' + (lastErr && lastErr.message));
     const d = j.data && j.data[symbol];
     // qfq 请求必须优先 qfqday: 接口若同时返回 day, 取 day 会拿到不复权价
     // (513500 有约 1:2 份额折算, 不复权序列会凭空多出约 -50% 的假跌幅)

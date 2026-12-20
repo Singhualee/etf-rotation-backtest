@@ -148,6 +148,21 @@ setTimeout(async () => {
   for (let i = 0; i < d.length; i++) if (d[i] <= '2021-12-31') i1 = i;
   const mWin2 = RE.computeMetrics(RE.runBacktest(ETF_DATA_G.etfs, pageOpts()), { rf, i0, i1 });
   cmpCards('D2b 自定义2021窗口×vol15% 指标一致', pageCards(), mWin2);
+  // 近三年快速区间: 期望窗口由独立复算的引擎日期序列推导(按数据末日倒推 3 个自然年)
+  const qb3 = document.querySelector('.controls .quick-range[data-years="3"]');
+  check('D3a 近三年快速区间按钮存在', !!qb3);
+  if (qb3) {
+    qb3.onclick();
+    const eEnd = d[d.length - 1];
+    const ey = +eEnd.slice(0, 4) - 3, em = +eEnd.slice(5, 7), ed = +eEnd.slice(8, 10);
+    let rdt = new Date(ey, em - 1, ed);
+    if (rdt.getMonth() !== em - 1) rdt = new Date(ey, em, 0);
+    const startD = rdt.getFullYear() + '-' + ('0' + (rdt.getMonth() + 1)).slice(-2) + '-' + ('0' + rdt.getDate()).slice(-2);
+    const i0r = d.findIndex(x => x >= startD);
+    const mWin3 = RE.computeMetrics(RE.runBacktest(ETF_DATA_G.etfs, pageOpts()), { rf, i0: i0r, i1: d.length - 1 });
+    cmpCards('D3b 近三年快速区间×vol15% 指标与引擎窗口口径一致', pageCards(), mWin3);
+    check('D3c 近三年快速区间按钮高亮', qb3.classList.contains('active'));
+  }
   document.getElementById('btnAll').onclick();
 
   // ---- E. 构建完整性: 单文件内联的引擎/数据与仓库版本一致, 且含全部修复标记 ----
@@ -167,7 +182,7 @@ setTimeout(async () => {
   check('E2 内联数据与仓库 data.js 逐字节一致', inlinedData.trim() === repoData.trim());
   check('E3 内联引擎含波动率历史不足保护(i-volLB<0)', inlinedEngine.includes('i - volLB < 0'));
   check('E4 内联引擎含单边成本口径(tv8 / 2)', inlinedEngine.includes('costRate * tv8 / 2'));
-  check('E5 内联页面含初始避险锁定与参数容错', built.includes('volOn0') && built.includes('参数组合无效'));
+  check('E5 内联页面含初始避险锁定(含原因提示)与参数容错', built.includes('syncRiskOffLock') && built.includes('roHint') && built.includes('参数组合无效'));
 
   // ---- F. 压力: 20次随机参数切换 + 确定性回归 ----
   const wds = ['0', '1', '2', '3', '4'], lbs = ['20', '22', '25', '30'], vols = ['', '0.12', '0.15', '0.18'], costs = ['0', '0.001'];

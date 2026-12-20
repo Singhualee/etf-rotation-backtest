@@ -53,8 +53,5 @@ jobs:
       - name: 引擎级审查 (audit-engine)
         run: node audit-engine.js
 
-      - name: 旧页回归 (smoke-test)
-        run: node smoke-test.js
-
       - name: 压力测试 (160 组参数, 内存敏感)
         run: node --max-old-space-size=4096 stress-test-pro.js

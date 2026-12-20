@@ -11,3 +11,6 @@ node_modules/
 
 # WorkBuddy 工作区数据（不进版本库）
 .workbuddy/
+
+# 本地服务写回前的自动备份（运行期产物，不进版本库）
+.backup/
