@@ -1,0 +1,37 @@
+# AGENTS.md — ETF 动量轮动策略回测
+
+单文件网页回测工具：在 4 只 ETF 的真实前复权日线上重放「动量轮动 + 波动率目标 + 绝对动量避险」策略。
+交付物是 `ETF动量轮动回测Pro.html`（约 1.5MB，内联 ECharts 与行情），双击即用、离线可跑。
+权威文档见 `README.md` 与 `需求规格说明书.md`（当前 v2.2）；本文件只是下次会话的恢复入口。
+
+## 怎么跑
+
+```bash
+python3 build_pro.py          # 改完源码必须重建单文件版
+node run_engine.js            # 生成 engine_result.json（须在 verify.py 之前）
+python3 verify.py             # JS 引擎 vs Python 独立实现逐项比对（ALL PASS）
+node smoke-test-pro.js        # 无头冒烟（约 120+ 项，单跑，勿并发）
+node audit-harness-pro.js     # UI 对抗审查
+node audit-engine.js          # 引擎级审查
+node --max-old-space-size=4096 stress-test-pro.js   # 压力测试（内存敏感，单独跑）
+# 注意：jsdom 加载 1.5MB 页面很吃内存；一次只跑一套，输出重定向到文件而非管道
+```
+
+需要 Safari / Firefox 把刷新数据写回本地文件时：双击 `启动Pro.command`（起 `serve.py`，仅监听 `127.0.0.1:8765`）。
+
+## 约定与红线
+
+- **不要直接改 `ETF动量轮动回测Pro.html`**（构建产物）。改 `app-pro.html`（界面/逻辑）、`engine.js`（回测/指标）、`data.js`（由 `rebuild_data.js` 生成），再跑 `build_pro.py`。
+- `data.js` 有两条顶层语句：`var ETF_DATA = {...}` 与 `ETF_DATA.extended = {...}`；解析时 Python 用 `JSONDecoder().raw_decode()`、JS 用 `rebuild_data.js` 的 `splitDataJs()`，不要整体 parse。
+- 页面默认档位：周五调仓 / 25 日动量 / 波动率目标 18% / 避险开 / 切换成本 0.1% / 无风险利率 2%。改默认值须同步 `smoke-test-pro.js` 的 `PRO_OPTS`、`build_pro.py` 注释与需求规格 §8.2。
+- 波动率目标开启时引擎要求避险债券作补足仓位（`engine.js` 会抛错），页面因此锁定避险复选框并显示原因提示；不要单独取消这个约束。
+- 行情接口优先 `proxy.finance.qq.com/ifzqgtimg`，失败回退 `web.ifzq.gtimg.cn` 与页面 JSONP；刷新同时抓 4 只轮动标的与对比基准 513500，全部成功才应用。
+- 测试基线（2026-12-20）：verify ALL PASS；冒烟 122 / UI 对抗 40 / 引擎 20 / 压力 5，共 187 项。加断言后同步 README 基线数字。
+- 结构/交互改动后按 `需求规格说明书.md` 与 README 同步更新；`ci_check_build.py` 在 CI 校验「重建产物 == 已提交产物」（忽略构建时间戳行）。
+
+## 当前状态
+
+- 数据截至 2026-12-18（`data.js`，抓取于 2026-12-20）；页面默认档位总收益 +292.79% / 年化 +24.77% / 夏普 1.289 / 最大回撤 -12.58%。
+- 已完成：本地服务写回、对比基准刷新修复、控制栏三行重排、近 1/2/3/5/10 年快捷区间、长历史(2013起)、避险锁定提示。
+- 仓库外的盘后自动化任务「ETF回测盘后数据更新」负责每个交易日 16:30 重建内嵌数据（配置不在仓库内）。
+- 工作区每日记忆在上级目录 `.workbuddy/memory/YYYY-MM-DD.md`；本目录 `.workbuddy/memory/` 为 2026-10 的历史日志。
