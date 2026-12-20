@@ -12,6 +12,9 @@ http://127.0.0.1:<port>/ 提供出来, 页面刷新成功后 POST /api/save, 由
     python3 serve.py --open default   # 启动并用系统默认浏览器打开
     python3 serve.py --port 9000      # 指定起始端口(占用时自动顺延)
 
+关闭终端窗口(或 Ctrl+C / kill)时, 会顺带关闭浏览器里由本服务打开的页面标签
+(macOS AppleScript; 首次可能需授权「终端想要控制 Safari」, 拒绝则仅退出服务)。
+
 安全:
   - 只监听 127.0.0.1, 不对外网开放;
   - 校验 Host 必须是 127.0.0.1 / localhost(防 DNS rebinding);
@@ -25,6 +28,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -48,7 +52,10 @@ WRITE_LOCK = threading.Lock()
 
 
 def log(msg):
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+    try:
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+    except Exception:   # 终端窗口被关闭时 stdout 可能已断, 清理阶段不应因此抛错
+        pass
 
 
 def make_backup():
@@ -274,6 +281,70 @@ def open_browser(kind, url):
         pass
 
 
+def close_tabs_script(app, port):
+    """生成只关闭本服务页面标签的 AppleScript(匹配 URL 前缀, 不碰用户其它标签)。"""
+    prefixes = [f"http://127.0.0.1:{port}", f"http://localhost:{port}"]
+    cond = " or ".join(f'u starts with "{p}"' for p in prefixes)
+    # 逆序关闭, 避免关闭标签后下标错位; 应用未运行时不启动它
+    return f'''if application "{app}" is running then
+  tell application "{app}"
+    repeat with w in windows
+      repeat with i from (count of tabs of w) to 1 by -1
+        set u to (URL of tab i of w) as text
+        if {cond} then close tab i of w
+      end repeat
+    end repeat
+  end tell
+end if'''
+
+
+def preflight_automation(kind="safari"):
+    """启动时提前申请「终端控制 Safari」授权(在终端窗口还开着时弹框, 用户能看见并允许)。
+    仅在 macOS + --open safari 时调用; 失败时给出明确指引, 不阻塞服务。"""
+    if kind != "safari" or sys.platform != "darwin":
+        return
+    script = ('if application "Safari" is running then\n'
+              '  tell application "Safari" to return count of windows\n'
+              'else\n'
+              '  return -1\n'
+              'end if')
+    try:
+        r = subprocess.run(["/usr/bin/osascript", "-e", script],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           text=True, timeout=120)
+        if r.returncode == 0:
+            log("已获得控制 Safari 权限: 关闭本窗口时会自动关闭对应网页标签")
+        else:
+            log("未获得「终端控制 Safari」权限: 关闭本窗口后需手动关闭网页标签")
+            log("如需自动关闭: 打开 系统设置 → 隐私与安全性 → 自动化 → 终端, 勾选 Safari 后重新启动本服务")
+    except subprocess.TimeoutExpired:
+        log("等待「终端控制 Safari」授权超时: 关闭本窗口后需手动关闭网页标签")
+    except Exception as e:
+        log(f"检查 Safari 自动化权限失败(可忽略): {e}")
+
+
+def close_browser_tabs(port, kind="safari"):
+    """关闭由本本地服务打开的浏览器标签(用户关闭启动Pro.command的终端窗口时顺带执行)。
+    Safari 走 AppleScript; default 模式会依次尝试 Safari / Chrome。首次使用时 macOS 可能
+    弹出「终端想要控制 Safari」授权框, 允许一次即可。失败只记录, 不影响退出。"""
+    if kind == "none" or sys.platform != "darwin":
+        return
+    apps = ["Safari"] if kind == "safari" else ["Safari", "Google Chrome"]
+    for app in apps:
+        if not os.path.isdir(f"/Applications/{app}.app"):
+            continue
+        try:
+            r = subprocess.run(["/usr/bin/osascript", "-e", close_tabs_script(app, port)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               text=True, timeout=4)
+            if r.returncode != 0 and r.stderr:
+                log(f"关闭 {app} 标签失败(可忽略): {r.stderr.strip()[:120]}")
+        except subprocess.TimeoutExpired:
+            log(f"关闭 {app} 标签超时(可能未授权终端控制 {app})")
+        except Exception as e:
+            log(f"关闭 {app} 标签异常(可忽略): {e}")
+
+
 def main():
     ap = argparse.ArgumentParser(description="ETF动量轮动回测Pro 本地服务(Safari 直接写回本地文件)")
     ap.add_argument("--port", type=int, default=8765, help="起始端口(默认 8765)")
@@ -293,14 +364,31 @@ def main():
     srv = Server(("127.0.0.1", port), Handler)
     log(f"本地服务已启动: {url}")
     log(f"写回目标: {TARGET}")
-    log("保持本窗口开启; 在页面点\"刷新数据\"后会直接写回该文件(旧文件自动备份到 .backup/)。按 Ctrl+C 停止。")
+    log("保持本窗口开启; 在页面点\"刷新数据\"后会直接写回该文件(旧文件自动备份到 .backup/)。关闭本窗口或按 Ctrl+C 会同时关闭对应网页标签。")
     open_browser(args.open, url)
+    if args.open == "safari" and sys.platform == "darwin":
+        threading.Thread(target=preflight_automation, kwargs={"kind": args.open}, daemon=True).start()
+
+    # 关闭终端窗口(SIGHUP)或 kill(SIGTERM) 也走统一清理流程, 与 Ctrl+C 一样顺带关闭网页标签
+    def _on_quit(signum, frame):
+        raise KeyboardInterrupt
+    for sig in (getattr(signal, "SIGHUP", None), getattr(signal, "SIGTERM", None)):
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_quit)
+            except (ValueError, OSError):
+                pass
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        log("已停止本地服务")
+        pass
     finally:
         srv.server_close()
+        close_browser_tabs(port, args.open)
+        try:
+            log("已停止本地服务")
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

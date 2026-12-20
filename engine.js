@@ -151,10 +151,12 @@
             var isRiskOff7 = false;
             if (riskOff && best7 < riskOff.floor) { chosen7 = bondK; isRiskOff7 = chosen7 !== bestK7; }
             var chosenM7 = momenta7[etfs[chosen7].code];
+            // 避险触发时目标无条件生效: 否则当全部动量<0、但持仓跌幅小于国债时,
+            // 会被"并列保持"(chosenM > 当前持仓动量)条件否决, 避险形同虚设
             if (held === null) {
               switches.push({ date: d5, from: null, to: chosen7, momenta: momenta7, riskOff: isRiskOff7 });
               held = chosen7;
-            } else if (chosen7 !== held && chosenM7 > momenta7[etfs[held].code]) {
+            } else if (chosen7 !== held && (isRiskOff7 || chosenM7 > momenta7[etfs[held].code])) {
               switches.push({ date: d5, from: held, to: chosen7, momenta: momenta7, riskOff: isRiskOff7 });
               held = chosen7;
             }
@@ -221,7 +223,8 @@
           if (held === null) {
             switches.push({ date: d5, from: null, to: chosen, momenta: momenta, riskOff: isRiskOff });
             held = chosen;
-          } else if (chosen !== held && chosenM > momenta[etfs[held].code]) {
+          } else if (chosen !== held && (isRiskOff || chosenM > momenta[etfs[held].code])) {
+            // 避险触发时目标无条件生效(不受并列保持条件限制); 普通轮动仍要求动量严格更大
             switches.push({ date: d5, from: held, to: chosen, momenta: momenta, riskOff: isRiskOff });
             held = chosen;
             if (costRate > 0) v *= (1 - costRate); // 切换持仓: 扣减交易成本

@@ -35,6 +35,13 @@ label.rf input[type=checkbox]{width:auto;margin:0;accent-color:var(--accent)}
 label.rf b{color:var(--text);min-width:34px;text-align:right}
 .lockhint{font-size:12px;color:var(--muted);display:none;cursor:help}
 .lockhint.show{display:inline}
+/* 本地服务停止后的遮罩: 无法靠浏览器脚本强制关标签时, 至少明确告知并给关闭/重连入口 */
+.srvdown{position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,.72);display:flex;align-items:center;justify-content:center;padding:24px}
+.srvdown>div{background:#fff;color:#1f2937;border-radius:12px;padding:22px 26px;max-width:480px;box-shadow:0 12px 40px rgba(0,0,0,.28);font-size:14px;line-height:1.75}
+.srvdown h3{margin:0 0 8px;font-size:16px;color:#1f2937}
+.srvdown .btns{margin-top:14px}
+.srvdown button{margin-right:10px;padding:7px 14px;border-radius:8px;border:1px solid #cbd5e1;background:#f8fafc;cursor:pointer;font-size:13px}
+.srvdown button.pri{background:#d93831;color:#fff;border-color:#d93831}
 .metrics{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
 .metric{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px}
 .metric .k{font-size:12px;color:var(--muted)}
@@ -294,9 +301,60 @@ function applyExtended(on){
   }
   return false;
 }
+// ---- 用户设置持久化: 策略参数 / 无风险利率 / 对数坐标 / 长历史 ----
+// 时间区间偏好单独存 etfRotationWindowV1(见下方 applySelection); 这里存其余控件,
+// 页面重新加载(刷新/关掉重开)时恢复, 避免每次打开都回到默认档。
+var SETTINGS_KEY='etfRotationSettingsV1';
+function loadSettings(){
+  try{
+    var s=JSON.parse(localStorage.getItem(SETTINGS_KEY));
+    return (s && typeof s==='object') ? s : null;
+  }catch(e){ return null; }
+}
+function saveSettings(){
+  var o={
+    wd:document.getElementById('wdSel').value,
+    lb:document.getElementById('lbSel').value,
+    vol:document.getElementById('volSel').value,
+    ro:document.getElementById('riskOffChk').checked,
+    cost:document.getElementById('costSel').value,
+    rf:+document.getElementById('rfSlider').value,
+    log:document.getElementById('logChk').checked,
+    ext:document.getElementById('extChk').checked
+  };
+  try{ localStorage.setItem(SETTINGS_KEY, JSON.stringify(o)); }catch(e){}
+}
+// 逐项校验后恢复: 非法/越界值忽略并保持默认; 返回恢复后的 rf(供下方 rf 变量初始化)
+function restoreSettings(){
+  var s=loadSettings();
+  var sl=document.getElementById('rfSlider');
+  if(!s) return +sl.value/100;
+  function setSel(id, v){
+    if(v===undefined || v===null) return;
+    if(id==='volSel' && (v==='' || +v===0)) v='';   // 波动率目标关闭: 0 与 '' 等价
+    var el=document.getElementById(id);
+    for(var i=0;i<el.options.length;i++){
+      if(el.options[i].value===String(v)){ el.value=String(v); return; }
+    }
+  }
+  setSel('wdSel', s.wd); setSel('lbSel', s.lb); setSel('volSel', s.vol); setSel('costSel', s.cost);
+  if(typeof s.ro==='boolean') document.getElementById('riskOffChk').checked=s.ro;
+  if(typeof s.rf==='number' && isFinite(s.rf)){
+    var v=Math.min(+sl.max, Math.max(+sl.min, s.rf));
+    sl.value=v; document.getElementById('rfLabel').textContent=v+'%';
+  }
+  if(typeof s.log==='boolean') document.getElementById('logChk').checked=s.log;
+  if(s.ext===true){
+    var ex=document.getElementById('extChk');
+    ex.checked=true;
+    if(!applyExtended(true)) ex.checked=false;   // 长历史数据缺失时回退关闭
+  }
+  return +sl.value/100;
+}
+var initRf = restoreSettings();   // 必须早于首次 runBacktest, 否则首屏按默认参数算
 var bt = RotationEngine.runBacktest(etfs, stratOpts());
 var yearly = RotationEngine.yearlyReturns(bt);
-var rf = 0.02;
+var rf = initRf;
 var win = {i0:0, i1:bt.nav.length-1};   // 当前窗口索引
 var charts = [];
 
@@ -634,6 +692,37 @@ function detectLocalServer(){
 function localServerReady(){
   return localServerMode ? Promise.resolve(true) : detectLocalServer();
 }
+// 本地服务停止后的兜底: 终端关闭时 serve.py 会尝试用 AppleScript 关闭本标签页;
+// 若系统未授权「终端控制 Safari」(或 AppleScript 失败), 页面自己发现 /api/ping 连续失败后
+// 显示遮罩并尝试 window.close(), 至少让用户明确知道页面已失效、可安全关闭。
+function showServerStopped(){
+  if(document.getElementById('srvDown')) return;
+  var d=document.createElement('div');
+  d.id='srvDown'; d.className='srvdown';
+  var box=document.createElement('div');
+  box.innerHTML='<h3>本地服务已停止</h3>关闭「启动Pro.command」的终端窗口后，本页面已无法写回本地文件。<br>可以直接关闭此标签页；如需继续使用，请重新双击「启动Pro.command」后再打开。';
+  var btns=document.createElement('div'); btns.className='btns';
+  var b1=document.createElement('button'); b1.className='pri'; b1.textContent='关闭此页面';
+  b1.onclick=function(){ try{window.close();}catch(e){} };
+  var b2=document.createElement('button'); b2.textContent='重新连接';
+  b2.onclick=function(){ try{location.reload();}catch(e){} };
+  btns.appendChild(b1); btns.appendChild(b2); box.appendChild(btns); d.appendChild(box);
+  document.body.appendChild(d);
+  if(!window.__wbNoAutoClose){ try{window.close();}catch(e){} }
+}
+function watchLocalServer(){
+  if(window.__wbNoServerWatch) return;
+  var misses=0;
+  setInterval(function(){
+    if(!localServerMode) return;
+    fetch('/api/ping',{cache:'no-store'}).then(function(r){
+      if(!r.ok) throw new Error('ping failed'); misses=0;
+    }).catch(function(){
+      misses++;
+      if(misses>=2) showServerStopped();
+    });
+  }, 1500);
+}
 function saveViaLocalServer(html){
   return fetch('/api/save', {
     method: 'POST',
@@ -947,8 +1036,9 @@ rfSlider.oninput = function(){
   rf = +rfSlider.value/100;
   document.getElementById('rfLabel').textContent = rfSlider.value + '%';
   renderMetrics(); renderCmpTable();
+  saveSettings();
 };
-document.getElementById('logChk').onchange = renderNavChart;
+document.getElementById('logChk').onchange = function(){ renderNavChart(); saveSettings(); };
 
 // ---- 策略参数变更: 重跑引擎并全量重渲染 ----
 function rebuildTimeSelectors(){
@@ -975,7 +1065,7 @@ function updateStrategyNote(){
   var vol=+document.getElementById('volSel').value;
   document.getElementById('stratNote').innerHTML =
     '策略：每<b>'+wd+'</b>（休市则顺延至当周下一交易日；若当周已无则提前至当周最后交易日，每周恰好调仓一次）收盘比较四只 ETF 过去 <b>'+
-    document.getElementById('lbSel').value+'</b> 个交易日涨幅，持有最强者；并列时保持原持仓；数据不足者不参与比较。'+
+    document.getElementById('lbSel').value+'</b> 个交易日涨幅，持有最强者；并列时保持原持仓（避险触发时不受此限，直接转国债）；数据不足者不参与比较。'+
     '避险规则<b>'+(ro?'开启':'关闭')+'</b>'+(ro?(vol>0?'（波动率目标开启时固定开启，国债同时作为仓位补足资产）：':'：')+'最强动量 &lt; 0 时，全仓转入 511260 十年国债ETF。':'。')+
     (vol>0
       ?'波动率目标<b>'+ (vol*100) +'%</b>开启：每个调仓日按持有 ETF 过去 20 个交易日实际波动率定仓——风险腿仓位 = min(100%, 目标波动率÷实际波动率)，余额持有 511260 国债ETF（实际波动率低于目标时满仓，不加杠杆）。'
@@ -995,11 +1085,17 @@ function rerunStrategy(){
   yearly = RotationEngine.yearlyReturns(bt);
   rebuildTimeSelectors();
   setCustomBounds();
-  win = {i0:0, i1:bt.nav.length-1};
-  markActive('all');
-  savePref({type:'all'});   // 窗口已重置为全部区间, 偏好同步保存, 避免下次打开又恢复成旧窗口
   updateStrategyNote();
-  renderAll(); renderYearChart(); updateSubtitle();
+  // 保留当前时间区间: 按已保存的偏好在新日历上重新定位(参数变化只轻微移动起点/终点),
+  // 定位失败(如长历史切换后所选年份已不存在)才回到全部区间
+  var p = loadPref();
+  if(!(p && applySelection(p))){
+    win = {i0:0, i1:bt.nav.length-1};
+    markActive('all');
+    savePref({type:'all'});
+    renderAll();
+  }
+  renderYearChart(); updateSubtitle();
   return true;
 }
 // 波动率目标需要避险债券作为仓位补足资产: 开启波动率目标时强制开启避险并锁定复选框,
@@ -1018,15 +1114,18 @@ function syncRiskOffLock(){
   document.getElementById(id).onchange = function(){
     syncRiskOffLock();
     rerunStrategy();
+    saveSettings();
   };
 });
 document.getElementById('extChk').onchange = function(){
   if(!applyExtended(this.checked)){
     this.checked = false;
     document.getElementById('stratNote').innerHTML = '<span style="color:#c0392b">长历史数据不可用（缺 ETF_DATA.extended）</span>';
+    saveSettings();
     return;
   }
   if(!rerunStrategy()){ applyExtended(false); rerunStrategy(); }
+  saveSettings();
 };
 // 初始加载也执行一次避险锁定(默认波动率目标18%已选中)
 syncRiskOffLock();
@@ -1473,6 +1572,7 @@ detectLocalServer().then(function(on){
     if (st0.textContent.indexOf('本地服务') < 0){
       st0.textContent = (st0.textContent ? st0.textContent + ' · ' : '') + '本地服务模式：刷新后可写回本地文件';
     }
+    watchLocalServer();   // 同时监听服务是否已停止(关闭终端后的兜底提示)
   }
   setupAutoRefresh();                   // 界面已渲染完成, 需要时在后台静默更新数据
 });

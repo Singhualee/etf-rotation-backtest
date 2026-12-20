@@ -74,6 +74,11 @@ const bt15 = RotationEngine.runBacktest(ETF_DATA.etfs, OPT15);
   check('switches 日期都在 dates 内且 from/to 合法', switches.every(s => dates.includes(s.date) && (s.from === null || s.from >= 0) && s.to >= 0 && s.to < ETF_DATA.etfs.length));
   // 避险不变量: 每个 switch 若 riskOff 标记, to 必须是 bondIdx
   check('riskOff 切换目标必为国债', switches.filter(s => s.riskOff).every(s => s.to === bondIdx));
+  // 避险不被并列保持否决: 调仓日全部动量<0 时, 调仓后必须持有国债(或本来就是国债)
+  const allNegDays = bt15.rebalances.filter(r => Object.values(r.momenta).every(v => v !== null && v < 0));
+  check('全部动量<0 的调仓日调仓后必为国债',
+    allNegDays.length > 0 && allNegDays.every(r => r.to === bondIdx),
+    allNegDays.length + '天, 未转国债 ' + allNegDays.filter(r => r.to !== bondIdx).length);
   // 波动率路径: 权重只应在调仓日变动(周五或节假日顺延/提前的调仓日)
   // 独立复算器已验证日期一致, 用其 rebDays 集合做判据
   let wChangeOutside = 0;
@@ -123,7 +128,7 @@ function independentSim(etfs, opts) {
       let ch = bk, ro = false;
       if (best < FLOOR) { ch = bondK; ro = ch !== bk; }
       if (held === null) held = ch;
-      else if (ch !== held && ms[ch] > ms[held]) held = ch;
+      else if (ch !== held && (ro || ms[ch] > ms[held])) held = ch;
       const tw = new Array(K).fill(0);
       if (held === bondK) tw[held] = 1;
       else { const v = vol20(i, held); tw[held] = (v === null || v <= 0) ? 1 : Math.min(1, TV / v); tw[bondK] = 1 - tw[held]; }
@@ -163,8 +168,14 @@ function independentSim(etfs, opts) {
   const btBase = RotationEngine.runBacktest(ETF_DATA.etfs, { lookback: 25, rebalanceWeekday: 4, costRate: 0.001, riskOff: { floor: 0, bondCode: BOND } });
   const mB = RotationEngine.computeMetrics(btBase, { rf: 0.02 });
   // 该基线随 data.js 最新交易日延伸会有微小漂移; 更新数据时同步刷新, 并复核漂移是否只来自新增交易日
-  check('基线(无vol)仍为 24.59%/16.21%', Math.abs(mB.annualized - 0.2459) < 0.0005 && Math.abs(mB.maxDD - 0.1621) < 0.0005,
+  check('基线(无vol)仍为 25.00%/16.21%', Math.abs(mB.annualized - 0.2500) < 0.0005 && Math.abs(mB.maxDD - 0.1621) < 0.0005,
     (mB.annualized * 100).toFixed(2) + '/' + (mB.maxDD * 100).toFixed(2));
+  // 无波动目标路径同样必须无条件执行避险(否则只修了 vol 路径)
+  const bondIdxNV = ETF_DATA.etfs.findIndex(e => e.code === BOND);
+  const allNegNV = btBase.rebalances.filter(r => Object.values(r.momenta).every(v => v !== null && v < 0));
+  check('无波动目标路径: 全部动量<0 的调仓日调仓后必为国债',
+    allNegNV.length > 0 && allNegNV.every(r => r.to === bondIdxNV),
+    allNegNV.length + '天, 未转国债 ' + allNegNV.filter(r => r.to !== bondIdxNV).length);
 
   // 对比基准走独立通道: 带上它时策略净值/基准/日期必须逐字节不变
   const btC = RotationEngine.runBacktest(ETF_DATA.etfs, { lookback: 25, rebalanceWeekday: 4, costRate: 0.001,

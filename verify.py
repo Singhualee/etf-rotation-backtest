@@ -1,17 +1,27 @@
 #!/usr/bin/env python3
 """verify.py — 用 Python 独立实现同一策略, 与 engine.js 的结果交叉验证
-规则: 每周五(休市顺延当周最后交易日)收盘比较过去20个自身交易日涨幅, 全仓切换最大者
-      并列保持原持仓; 信号与成交同用收盘价; 无费用; 夏普无风险利率=2%
+
+覆盖内容:
+  1) 基准策略(20日动量/周五/零成本/无波动目标/无避险) 与 engine_result.json 顶层字段逐项对拍
+  2) 额外情景(来自 engine_result.json 的 scenarios): 页面默认档位(含波动率目标/避险/成本)
+     与"仅避险不开波动率目标"档位 —— 两条路径都独立复算, 逐日净值/持仓/调仓/指标对拍
+
+规则要点:
+  - 每周固定调仓日(默认周五, 休市顺延当周首个 >= 该星期 的交易日; 若当周没有则提前至当周最后交易日)
+  - 调仓日收盘比较各 ETF 过去 lookback 个自身交易日涨幅, 切换到最强者
+  - 并列处理: 最大值不严格大于当前持仓动量时保持原持仓
+  - 绝对动量避险: 最强动量 < floor 时目标改为国债; 此时避险目标无条件切换(不受并列保持限制)
+  - 波动率目标: 风险腿仓位 = min(1, target / 20日年化实现波动率), 余额持国债; 调仓日收盘定仓,
+    当日收益归旧权重, 换手成本按单边 Σ|Δw|/2 × costRate 计, 建仓不计成本
+  - 信号与成交同用收盘价; 无风险利率 rf=2%
 """
 import json
 import math
 import os
 import datetime as dt
-from collections import defaultdict
 
 # 脚本自身所在目录: 不写死绝对路径, 以便在 CI/其他机器上直接运行
 DIR = os.path.dirname(os.path.abspath(__file__))
-LOOKBACK = 20
 RF = 0.02
 
 
@@ -27,7 +37,15 @@ def monday_of(d):
     return d - dt.timedelta(days=d.weekday())
 
 
-def run(bt_data):
+def run(bt_data, opts=None):
+    opts = opts or {}
+    LB = opts.get("lookback", 20)
+    WD = opts.get("rebalanceWeekday", 4)      # 0=周一 ... 4=周五
+    COST = opts.get("costRate", 0.0)
+    RISK_OFF = opts.get("riskOff")
+    VT = opts.get("volTarget", 0.0)
+    VLB = opts.get("volLookback", 20)
+
     etfs = bt_data["etfs"]
     K = len(etfs)
     calendar = sorted({d for e in etfs for d in e["dates"]})
@@ -45,40 +63,159 @@ def run(bt_data):
 
     def momentum(i, k):
         idx = own_idx[k][i]
-        if idx < LOOKBACK:
+        if idx < LB:
             return None
-        return etfs[k]["closes"][idx] / etfs[k]["closes"][idx - LOOKBACK] - 1
+        return etfs[k]["closes"][idx] / etfs[k]["closes"][idx - LB] - 1
 
     start = next(i for i in range(n)
-                if all(own_idx[k][i] >= LOOKBACK for k in range(K)))
+                 if all(own_idx[k][i] >= LB for k in range(K)))
 
-    week_last = {}
+    # 调仓日: 与 engine.js 完全一致的"当周首个 weekday >= WD 的交易日; 否则当周最后交易日"
+    reb = set()
+    cur_wk, wk_days = None, []
+
+    def flush_week():
+        if cur_wk is None:
+            return
+        pick = None
+        for ix in wk_days:
+            if dt.date.fromisoformat(calendar[ix]).weekday() >= WD:
+                pick = ix
+                break
+        if pick is None:
+            pick = wk_days[-1]
+        reb.add(pick)
+
     for i in range(start, n):
         wk = monday_of(dt.date.fromisoformat(calendar[i]))
-        week_last[wk] = i
-    reb = set(week_last.values())
+        if wk != cur_wk:
+            flush_week()
+            cur_wk, wk_days = wk, []
+        wk_days.append(i)
+    flush_week()
 
     first_reb = next(i for i in range(start, n) if i in reb)
 
-    dates, nav, holding, switches = [], [], [], []
+    bond_k = -1
+    if RISK_OFF:
+        codes = [e["code"] for e in etfs]
+        if RISK_OFF.get("bondCode") not in codes:
+            raise ValueError("riskOff.bondCode 不在标的列表中: " + str(RISK_OFF.get("bondCode")))
+        bond_k = codes.index(RISK_OFF["bondCode"])
+        if VT > 0 and bond_k < 0:
+            raise ValueError("volTarget 需要 riskOff.bondCode 指定避险债券ETF")
+    floor = RISK_OFF.get("floor", 0) if RISK_OFF else None
+
+    def realized_vol(i, k):
+        if i - VLB < 0:
+            return None
+        rs = []
+        for j in range(i - VLB + 1, i + 1):
+            a, b = ffill[k][j - 1], ffill[k][j]
+            if a is None or b is None:
+                return None
+            rs.append(b / a - 1)
+        if len(rs) < VLB:
+            return None
+        m = sum(rs) / len(rs)
+        v = sum((x - m) ** 2 for x in rs)
+        return math.sqrt(v / (len(rs) - 1)) * math.sqrt(252)
+
+    use_vol = VT > 0
+    dates, nav, holding, switches, rebalances = [], [], [], [], []
     held, prev = None, 1.0
+    w, pending_cost = None, 0.0
+
     for i in range(first_reb, n):
-        v = 1.0 if held is None else prev * ffill[held][i] / ffill[held][i - 1]
-        if i in reb:
-            best, best_k = -math.inf, -1
-            momenta = {}
-            for k in range(K):
-                m = momentum(i, k)
-                momenta[k] = m
-                if m is not None and m > best:
-                    best, best_k = m, k
-            if best_k >= 0:
-                if held is None:
-                    switches.append({"date": calendar[i], "from": None, "to": best_k, "momenta": momenta})
-                    held = best_k
-                elif best_k != held and best > momenta[held]:
-                    switches.append({"date": calendar[i], "from": held, "to": best_k, "momenta": momenta})
-                    held = best_k
+        if use_vol:
+            w_new = None
+            if i in reb:
+                best, best_k = -math.inf, -1
+                momenta = {}
+                for k in range(K):
+                    m = momentum(i, k)
+                    momenta[k] = m
+                    if m is not None and m > best:
+                        best, best_k = m, k
+                if best_k >= 0:
+                    held_before = held
+                    chosen, is_riskoff = best_k, False
+                    if RISK_OFF and best < floor:
+                        chosen = bond_k
+                        is_riskoff = chosen != best_k
+                    chosen_m = momenta[chosen]
+                    # 避险触发时目标无条件生效; 普通轮动要求动量严格大于当前持仓(并列保持)
+                    if held is None:
+                        switches.append({"date": calendar[i], "from": None, "to": chosen,
+                                         "riskOff": is_riskoff, "momenta": momenta})
+                        held = chosen
+                    elif chosen != held and (is_riskoff or chosen_m > momenta[held]):
+                        switches.append({"date": calendar[i], "from": held, "to": chosen,
+                                         "riskOff": is_riskoff, "momenta": momenta})
+                        held = chosen
+                    tw = [0.0] * K
+                    if held is not None:
+                        if held == bond_k:
+                            tw[held] = 1.0
+                        else:
+                            vol = realized_vol(i, held)
+                            if vol is None or vol <= 0:
+                                tw[held] = 1.0
+                            else:
+                                tw[held] = min(1.0, VT / vol)
+                                tw[bond_k] = 1.0 - tw[held]
+                    vols = [realized_vol(i, k) for k in range(K)]
+                    rebalances.append({"date": calendar[i], "from": held_before, "to": held,
+                                       "riskOff": is_riskoff and held_before != held,
+                                       "momenta": momenta, "vols": vols, "w": tw})
+                    tv, had_w = 0.0, w is not None
+                    for k in range(K):
+                        tv += abs(tw[k] - (w[k] if had_w else 0.0))
+                    pending_cost = COST * tv / 2 if had_w else 0.0  # 建仓不计成本
+                    w_new = tw
+            if held is None:
+                v = 1.0
+            else:
+                r = 0.0
+                for k in range(K):
+                    if w is not None and w[k] > 0:
+                        r += w[k] * (ffill[k][i] / ffill[k][i - 1] - 1)
+                v = prev * (1 + r) * (1 - pending_cost)
+            if w_new is not None:
+                w = w_new
+            pending_cost = 0.0
+        else:
+            v = 1.0 if held is None else prev * ffill[held][i] / ffill[held][i - 1]
+            if i in reb:
+                best, best_k = -math.inf, -1
+                momenta = {}
+                for k in range(K):
+                    m = momentum(i, k)
+                    momenta[k] = m
+                    if m is not None and m > best:
+                        best, best_k = m, k
+                if best_k >= 0:
+                    held_before = held
+                    chosen, is_riskoff = best_k, False
+                    if RISK_OFF and best < floor:
+                        chosen = bond_k
+                        is_riskoff = chosen != best_k
+                    chosen_m = momenta[chosen]
+                    if held is None:
+                        switches.append({"date": calendar[i], "from": None, "to": chosen,
+                                         "riskOff": is_riskoff, "momenta": momenta})
+                        held = chosen
+                    elif chosen != held and (is_riskoff or chosen_m > momenta[held]):
+                        switches.append({"date": calendar[i], "from": held, "to": chosen,
+                                         "riskOff": is_riskoff, "momenta": momenta})
+                        held = chosen
+                        if COST > 0:
+                            v *= (1 - COST)
+                    vols = [realized_vol(i, k) for k in range(K)]
+                    rebalances.append({"date": calendar[i], "from": held_before, "to": held,
+                                       "riskOff": is_riskoff and held_before != held,
+                                       "momenta": momenta, "vols": vols, "w": None})
+
         dates.append(calendar[i])
         nav.append(v)
         holding.append(-1 if held is None else held)
@@ -105,12 +242,12 @@ def run(bt_data):
     band_units = [0.25 / ffill[k][first_reb] for k in range(K)]
     band_equal_nav, band_reb_count = [], 0
     for i in range(first_reb, n):
-        v = sum(band_units[k] * ffill[k][i] for k in range(K))
-        need = any(abs(band_units[k] * ffill[k][i] / v - 0.25) > 0.05 for k in range(K))
+        vv = sum(band_units[k] * ffill[k][i] for k in range(K))
+        need = any(abs(band_units[k] * ffill[k][i] / vv - 0.25) > 0.05 for k in range(K))
         if need:
-            band_units = [v / (K * ffill[k][i]) for k in range(K)]
+            band_units = [vv / (K * ffill[k][i]) for k in range(K)]
             band_reb_count += 1
-        band_equal_nav.append(v)
+        band_equal_nav.append(vv)
 
     # 指标
     rs = [nav[i] / nav[i - 1] - 1 for i in range(1, len(nav))]
@@ -135,7 +272,7 @@ def run(bt_data):
     for i in range(len(nav)):
         wk = monday_of(dt.date.fromisoformat(dates[i]))
         week_end[wk] = i
-    idxs = [week_end[w] for w in sorted(week_end)]
+    idxs = [week_end[w2] for w2 in sorted(week_end)]
     wins, prev_ref = 0, nav[0]
     for li in idxs:
         if li > 0:
@@ -150,7 +287,10 @@ def run(bt_data):
         "compare": compare, "compareStart": compare_start, "compareCodes": compare_codes,
         "bandEqualNav": band_equal_nav, "bandRebCount": band_reb_count,
         "benchmarks": benchmarks,
-        "switches": [{"date": s["date"], "from": s["from"], "to": s["to"]} for s in switches],
+        "switches": [{"date": s["date"], "from": s["from"], "to": s["to"],
+                      "riskOff": s.get("riskOff", False)} for s in switches],
+        "rebalances": [{"date": r["date"], "from": r["from"], "to": r["to"],
+                        "riskOff": r["riskOff"], "momenta": r["momenta"]} for r in rebalances],
         "metrics": {
             "total": total, "annualized": annualized, "vol": sd * math.sqrt(252),
             "sharpe": sharpe, "maxDD": max_dd, "currentDD": cur_dd,
@@ -159,6 +299,10 @@ def run(bt_data):
             "switches": len(switches) - 1,  # 不含建仓
         },
     }
+
+
+METRIC_KEYS = ("total", "annualized", "vol", "sharpe", "maxDD", "currentDD",
+               "calmar", "ulcer", "martin", "weeklyWinRate", "switches")
 
 
 def main():
@@ -176,12 +320,18 @@ def main():
             good = abs(a - b) <= tol
         ok = ok and good
         print(f"  {'PASS' if good else 'FAIL'}  {name}: py={a!r} js={b!r}")
+        return good
+
+    def eq(name, a, b):
+        nonlocal ok
+        good = a == b
+        ok = ok and good
+        print(f"  {'PASS' if good else 'FAIL'}  {name}: py={a} js={b}")
+        return good
 
     print("== 基本信息 ==")
     for k in ("firstDate", "lastDate", "nDays"):
-        good = py[k] == js[k]
-        ok = ok and good
-        print(f"  {'PASS' if good else 'FAIL'}  {k}: py={py[k]} js={js[k]}")
+        eq(k, py[k], js[k])
 
     print("== 净值序列 ==")
     if len(py["nav"]) != len(js["nav"]):
@@ -203,6 +353,8 @@ def main():
             cmp(f"对比基准{py['compareCodes'][k]}起始下标", py["compareStart"][k], js["compareStart"][k], tol=0.5)
         mism = [i for i, (a, b) in enumerate(zip(py["holding"], js["holding"])) if a != b]
         print(f"  {'PASS' if not mism else 'FAIL'}  持仓序列一致 ({len(mism)}处不一致)")
+        if mism:
+            ok = False
 
     print("== 调仓记录 ==")
     py_sw = py["switches"]
@@ -218,9 +370,53 @@ def main():
                 print("    py:", a, " js:", b)
 
     print("== 指标 ==")
-    for k in ("total", "annualized", "vol", "sharpe", "maxDD", "currentDD",
-              "calmar", "ulcer", "martin", "weeklyWinRate", "switches"):
+    for k in METRIC_KEYS:
         cmp(k, py["metrics"][k], js["metrics"][k], tol=1e-9)
+
+    # ---- 额外情景: 避险 / 波动率目标 / 成本 两条路径的独立复算对拍 ----
+    for name, sc in (js.get("scenarios") or {}).items():
+        print(f"== 情景 {name} (options={json.dumps(sc.get('options', {}), ensure_ascii=False)}) ==")
+        ps = run(data, sc.get("options"))
+        for k in ("firstDate", "lastDate", "nDays"):
+            eq(k, ps[k], sc[k])
+        if len(ps["nav"]) != len(sc["nav"]):
+            ok = False
+            print(f"  FAIL  长度不一致 py={len(ps['nav'])} js={len(sc['nav'])}")
+        else:
+            dn = max(abs(a - b) for a, b in zip(ps["nav"], sc["nav"]))
+            cmp("净值最大绝对偏差", dn, 0, 1e-9)
+            mism = [i for i, (a, b) in enumerate(zip(ps["holding"], sc["holding"])) if a != b]
+            print(f"  {'PASS' if not mism else 'FAIL'}  持仓序列一致 ({len(mism)}处不一致)")
+            if mism:
+                ok = False
+        ps_sw, js_sw2 = ps["switches"], sc["switches"]
+        good = len(ps_sw) == len(js_sw2) and all(
+            a["date"] == b["date"] and a["from"] == b["from"] and a["to"] == b["to"]
+            and bool(a.get("riskOff")) == bool(b.get("riskOff"))
+            for a, b in zip(ps_sw, js_sw2))
+        ok = ok and good
+        print(f"  {'PASS' if good else 'FAIL'}  调仓记录(含避险标记)完全一致 (共{len(ps_sw)}条 / py {len(js_sw2)}条)")
+        pr_rb, js_rb = ps["rebalances"], sc["rebalances"]
+        good = len(pr_rb) == len(js_rb) and all(
+            a["date"] == b["date"] and a["from"] == b["from"] and a["to"] == b["to"]
+            and bool(a["riskOff"]) == bool(b["riskOff"])
+            for a, b in zip(pr_rb, js_rb))
+        ok = ok and good
+        print(f"  {'PASS' if good else 'FAIL'}  每期调仓决策(含 riskOff 标记)完全一致 (共{len(pr_rb)}条 / py {len(js_rb)}条)")
+        # 独立规则校验: 调仓日全部动量<0 时, 调仓后必须持有国债(避险不受并列保持限制)
+        opts = sc.get("options", {})
+        ro = opts.get("riskOff")
+        if ro:
+            codes = [e["code"] for e in data["etfs"]]
+            bond_i = codes.index(ro["bondCode"])
+            neg = [r for r in pr_rb
+                   if r["momenta"] and all(v is not None and v < ro.get("floor", 0) for v in r["momenta"].values())]
+            bad = [r for r in neg if r["to"] != bond_i]
+            good = bool(neg) and not bad
+            ok = ok and good
+            print(f"  {'PASS' if good else 'FAIL'}  全部动量<0 的调仓日均持有国债 ({len(neg)}天, 未转国债 {len(bad)}天)")
+        for k in METRIC_KEYS:
+            cmp(k, ps["metrics"][k], sc["metrics"][k], tol=1e-9)
 
     print()
     print("总体结论:", "ALL PASS ✓ 双实现一致" if ok else "存在差异, 需排查 ✗")

@@ -444,6 +444,30 @@ setTimeout(async () => {
   check('切到按年查看后快速区间按钮取消高亮', document.querySelectorAll('.controls button.quick-range.active').length === 0);
   document.getElementById('btnAll').onclick();
 
+  // 13c. 改策略参数不重置时间区间 + 其余设置写入本地偏好(刷新网页后恢复)
+  qbs[2].onclick();   // 近三年
+  const lbEl = document.getElementById('lbSel'), oldLb = lbEl.value;
+  lbEl.value = oldLb === '20' ? '25' : '20'; lbEl.onchange();
+  check('改策略参数后时间区间保持原选择(不被重置为全部)', (() => {
+    const p = JSON.parse(window.localStorage.getItem('etfRotationWindowV1'));
+    return qbs[2].classList.contains('active') && p && p.type === 'recent' && p.y === 3;
+  })(), document.querySelector('.quick-range.active') && document.querySelector('.quick-range.active').textContent + '/' + window.localStorage.getItem('etfRotationWindowV1'));
+  check('策略参数已写入偏好存储', (() => {
+    const s = JSON.parse(window.localStorage.getItem('etfRotationSettingsV1'));
+    return s && s.lb === lbEl.value && s.wd === '4' && s.vol === '0.18';
+  })(), window.localStorage.getItem('etfRotationSettingsV1'));
+  lbEl.value = oldLb; lbEl.onchange();
+  const rfEl = document.getElementById('rfSlider'), logEl = document.getElementById('logChk');
+  rfEl.value = '3.25'; rfEl.oninput();
+  logEl.checked = true; logEl.onchange();
+  check('无风险利率/对数坐标已写入偏好存储', (() => {
+    const s = JSON.parse(window.localStorage.getItem('etfRotationSettingsV1'));
+    return s && s.rf === 3.25 && s.log === true;
+  })(), window.localStorage.getItem('etfRotationSettingsV1'));
+  rfEl.value = '2'; rfEl.oninput();
+  logEl.checked = false; logEl.onchange();
+  document.getElementById('btnAll').onclick();
+
   // 14. 下次打开自动恢复上次所选区间(年/季/自定义)
   function freshDom(url, preSetup, allowAutoRefresh) {
     return new JSDOM(html, {
@@ -490,13 +514,49 @@ setTimeout(async () => {
     const b = dRecent.querySelector('.controls .quick-range[data-years="2"]');
     return !!b && b.classList.contains('active') && +dRecentCards['交易日数'] === expRecentExp2;
   })(), (dRecent.querySelector('.quick-range.active') || {}).textContent + '/' + dRecentCards['交易日数'] + ' vs ' + expRecentExp2);
-  const dom5 = freshDom('http://localhost/etf5.html',
-    w => w.localStorage.setItem('etfRotationWindowV1', '不是JSON'));   // 坏数据兜底
+  const dom5 = freshDom('http://localhost/etf5.html', w => {
+    w.localStorage.setItem('etfRotationWindowV1', '不是JSON');
+    w.localStorage.setItem('etfRotationSettingsV1', '不是JSON');
+  });   // 坏数据兜底
   await new Promise(r => setTimeout(r, 500));
-  check('偏好数据损坏时兜底为全部区间', (() => {
-    const c5 = {};
-    dom5.window.document.querySelectorAll('#metricCards .metric').forEach(m => { c5[m.querySelector('.k').textContent] = m.querySelector('.v').textContent; });
-    return c5['总收益率'] === EXP.total;
+  check('偏好数据损坏时兜底为全部区间且控件保持默认', (() => {
+    const d5 = dom5.window.document, c5 = {};
+    d5.querySelectorAll('#metricCards .metric').forEach(m => { c5[m.querySelector('.k').textContent] = m.querySelector('.v').textContent; });
+    return c5['总收益率'] === EXP.total && d5.getElementById('wdSel').value === '4' && d5.getElementById('lbSel').value === '25'
+      && d5.getElementById('volSel').value === '0.18' && d5.getElementById('riskOffChk').checked === true
+      && d5.getElementById('rfSlider').value === '2' && d5.getElementById('logChk').checked === false
+      && d5.getElementById('extChk').checked === false;
+  })());
+
+  // 14b. 刷新/重开恢复全部设置(策略参数 + 无风险利率 + 对数坐标 + 长历史开关 + 时间区间)
+  const SAVED_SETTINGS = { wd: '2', lb: '20', vol: '', ro: false, cost: '0', rf: 3.5, log: true, ext: false };
+  const domSet = freshDom('http://localhost/etf-settings.html', w => {
+    w.localStorage.setItem('etfRotationSettingsV1', JSON.stringify(SAVED_SETTINGS));
+    w.localStorage.setItem('etfRotationWindowV1', JSON.stringify({ type: 'recent', y: 2 }));
+  });
+  await new Promise(r => setTimeout(r, 500));
+  const dSet = domSet.window.document;
+  const setCards = {};
+  dSet.querySelectorAll('#metricCards .metric').forEach(m => { setCards[m.querySelector('.k').textContent] = m.querySelector('.v').textContent; });
+  check('重开恢复策略参数与视图选项', (() => {
+    return dSet.getElementById('wdSel').value === '2' && dSet.getElementById('lbSel').value === '20'
+      && dSet.getElementById('volSel').value === '' && dSet.getElementById('riskOffChk').checked === false
+      && dSet.getElementById('riskOffChk').disabled === false && dSet.getElementById('costSel').value === '0'
+      && dSet.getElementById('rfSlider').value === '3.5' && dSet.getElementById('rfLabel').textContent === '3.5%'
+      && dSet.getElementById('logChk').checked === true && dSet.getElementById('extChk').checked === false;
+  })(), ['wdSel','lbSel','volSel','riskOffChk','riskOffChk.disabled','costSel','rfSlider','rfLabel','logChk','extChk']
+      .map(id => { const p = id.split('.'); const el = dSet.getElementById(p[0]); return id + '=' + (p[1] ? el[p[1]] : (el.type === 'checkbox' ? el.checked : el.value)); }).join(','));
+  check('恢复设置后首屏指标与引擎按该设置重算一致', (() => {
+    const cbt = RotationEngine.runBacktest(ETF_DATA.etfs, { lookback: 20, rebalanceWeekday: 2, volTarget: 0, costRate: 0, riskOff: null });
+    const start = recentStartFor(cbt.dates[cbt.dates.length - 1], 2);
+    const i0 = cbt.dates.findIndex(d => d >= start);
+    const cm = RotationEngine.computeMetrics(cbt, { rf: 0.035, i0: i0, i1: cbt.dates.length - 1 });
+    return setCards['总收益率'] === fmtSigned(cm.total) && setCards['夏普比率'] === cm.sharpe.toFixed(3)
+      && setCards['交易日数'] === String(cm.tradingDays) && setCards['最大回撤'] === fmtSigned(-cm.maxDD);
+  })(), setCards['总收益率'] + '/' + setCards['夏普比率'] + '/' + setCards['交易日数']);
+  check('恢复设置的同时保留时间区间选择(近两年)', (() => {
+    const b = dSet.querySelector('.controls .quick-range[data-years="2"]');
+    return !!b && b.classList.contains('active');
   })());
 
   // 15. 打开时自动更新(缓存优先 + 每日一次 + 静默降级)
@@ -985,6 +1045,7 @@ setTimeout(async () => {
           return fetch(new URL(s, srvOrigin + '/'), o);
         };
         w.__wbExpectedTradingDay = '2099-01-01';
+        w.__wbNoAutoClose = true;   // 测试里保留遮罩, 不让 window.close 真的把 jsdom 关掉
       }, true);
       const dL = domLocal.window.document;
       // 自动更新要顺序抓 5 条序列(每条回溯多页), 固定等待时间不可靠: 轮询到状态不再是"正在更新"
@@ -1014,6 +1075,17 @@ setTimeout(async () => {
         dL.getElementById('refreshStatus').textContent);
       bakList = fs.readdirSync(pathLib.join(srvDir, '.backup'));
       check('本地服务模式: 再次写回又产生一份备份(第二次写入)', bakList.length === 2, bakList.length);
+      // 关闭本地服务(模拟关闭终端窗口): 页面 1.5s×2 轮询失败后应弹出"本地服务已停止"遮罩
+      srv.kill('SIGTERM');
+      let srvDownText = '';
+      for (let i = 0; i < 100; i++) {
+        await new Promise(r => setTimeout(r, 100));
+        const ov = dL.getElementById('srvDown');
+        if (ov) { srvDownText = ov.textContent; break; }
+      }
+      check('本地服务停止后页面弹出已停止遮罩(含关闭/重新连接)',
+        srvDownText.includes('本地服务已停止') && srvDownText.includes('关闭此页面') && srvDownText.includes('重新连接'),
+        srvDownText.slice(0, 80));
       domLocal.window.close();
     } catch (e) {
       check('本地服务模式测试执行无异常', false, e && e.stack ? e.stack.split('\n')[0] : e);

@@ -8,6 +8,31 @@ eval(fs.readFileSync(path.join(dir, 'data.js'), 'utf8'));
 var bt = RotationEngine.runBacktest(ETF_DATA.etfs, { lookback: 20, compare: ETF_DATA.compare });
 var metrics = RotationEngine.computeMetrics(bt, { rf: 0.02 });
 
+// 情景对照: 覆盖 避险/波动率目标/成本 两条路径, 供 verify.py 的 Python 独立实现逐项对拍
+function buildScenario(opts) {
+  var sbt = RotationEngine.runBacktest(ETF_DATA.etfs, opts);
+  var sm = RotationEngine.computeMetrics(sbt, { rf: 0.02 });
+  return {
+    options: opts,
+    firstDate: sbt.dates[0],
+    lastDate: sbt.dates[sbt.dates.length - 1],
+    nDays: sbt.dates.length,
+    nav: sbt.nav,
+    holding: sbt.holding,
+    switches: sbt.switches.map(function (s) {
+      return { date: s.date, from: s.from, to: s.to, riskOff: !!s.riskOff };
+    }),
+    rebalances: sbt.rebalances.map(function (r) {
+      return { date: r.date, from: r.from, to: r.to, riskOff: !!r.riskOff };
+    }),
+    metrics: {
+      total: sm.total, annualized: sm.annualized, vol: sm.vol, sharpe: sm.sharpe,
+      maxDD: sm.maxDD, currentDD: sm.currentDD, calmar: sm.calmar,
+      ulcer: sm.ulcer, martin: sm.martin, weeklyWinRate: sm.weeklyWinRate, switches: sm.switches,
+    },
+  };
+}
+
 var out = {
   firstDate: bt.dates[0],
   lastDate: bt.dates[bt.dates.length - 1],
@@ -35,6 +60,12 @@ var out = {
     martin: metrics.martin,
     weeklyWinRate: metrics.weeklyWinRate,
     switches: metrics.switches,
+  },
+  scenarios: {
+    defaultTier: buildScenario({ lookback: 25, rebalanceWeekday: 4, volTarget: 0.18, costRate: 0.001,
+      riskOff: { floor: 0, bondCode: '511260' } }),
+    riskOffNoVol: buildScenario({ lookback: 25, rebalanceWeekday: 4, costRate: 0.001,
+      riskOff: { floor: 0, bondCode: '511260' } }),
   },
 };
 fs.writeFileSync(path.join(dir, 'engine_result.json'), JSON.stringify(out));
