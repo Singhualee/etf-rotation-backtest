@@ -648,6 +648,27 @@ setTimeout(async () => {
     code: staleCache.compare.code, label: staleCache.compare.label, symbol: staleCache.compare.symbol,
     dates: staleCache.compare.dates.slice(0, cutAt), closes: staleCache.compare.closes.slice(0, cutAt),
   };
+  // 让缓存里的轮动数据末日明显晚于 data.js 内嵌对比基准末日(落后 > COMPARE_LAG_TOL=5 个交易日)。
+  // 否则本用例依赖运行当天与内嵌数据末日的距离: 数据更新后 1 周内落后不足阈值, 页面按规则不提示,
+  // 会把"正确行为"误判成失败。
+  const staleMainLast = staleCache.etfs[0].dates[staleCache.etfs[0].dates.length - 1];
+  const futureDates = [];
+  {
+    const d = new Date(staleMainLast + 'T00:00:00');
+    while (futureDates.length < 12) {
+      d.setDate(d.getDate() + 1);
+      if (d.getDay() !== 0 && d.getDay() !== 6) futureDates.push(fmtLocalDate(d));
+    }
+  }
+  staleCache.etfs.forEach(e => {
+    const lastClose = e.closes[e.closes.length - 1];
+    futureDates.forEach((dt, i) => {
+      e.dates.push(dt);
+      e.closes.push(+(lastClose * (1 + (i + 1) * 0.0005)).toFixed(4));
+    });
+  });
+  staleCache.endDate = futureDates[futureDates.length - 1];
+  staleCache.savedAt = Date.now();
   const EXPembeddedCmpTotal = fmtSigned(cmpRefMetrics(ETF_DATA.compare).total);
   const EXPstaleCmpTotal = fmtSigned(cmpRefMetrics(staleCache.compare).total);
   check('(假数据有效性) 过期对比基准算出的值与内嵌基准不同', EXPembeddedCmpTotal !== EXPstaleCmpTotal,
@@ -662,8 +683,8 @@ setTimeout(async () => {
     cmpRowTotal(ds, '513500') + ' vs 内嵌 ' + EXPembeddedCmpTotal + ' / 过期 ' + EXPstaleCmpTotal);
   const embCmpLast = (ETF_DATA.compare && ETF_DATA.compare.dates)
     ? ETF_DATA.compare.dates[ETF_DATA.compare.dates.length - 1] : '';
-  if (embCmpLast < EXPmockEnd) {
-    // 内嵌数据落后于最近交易日(常规状态): 过期缓存基准被拒绝后, 页面仍提示落后并由自动更新自愈
+  // 用例构造的缓存轮动数据末日超出内嵌基准 12 个交易日: 过期缓存基准被拒绝后, 页面仍应提示落后并由自动更新自愈
+  // (不再按运行日期分支: 以前在 data.js 刚更新后的 1 周内会走另一分支, 断言数量随日期变化)
     check('对比基准落后时给出提示(未自动更新时)',
       ds.getElementById('refreshStatus').textContent.includes('对比基准落后'),
       ds.getElementById('refreshStatus').textContent);
@@ -684,15 +705,6 @@ setTimeout(async () => {
       const c = JSON.parse(raw);
       return !!(c.compare && c.compare.dates[c.compare.dates.length - 1] === EXPmockEnd);
     })());
-  } else {
-    // 内嵌数据已是最新: 过期缓存基准仍被拒绝, 页面直接使用最新内嵌基准, 不应再提示落后
-    check('内嵌基准已最新: 拒绝过期缓存基准后不误报落后',
-      !ds.getElementById('refreshStatus').textContent.includes('对比基准落后'),
-      ds.getElementById('refreshStatus').textContent);
-    check('内嵌基准已最新: 对比表标普500行=内嵌基准复算值',
-      cmpRowTotal(ds, '513500') === EXPembeddedCmpTotal,
-      cmpRowTotal(ds, '513500') + ' vs 内嵌 ' + EXPembeddedCmpTotal);
-  }
 
   // 16. 净值图: 鼠标压在曲线上时, 明细只列该条 —— 必须与画面"其余曲线淡出"严格一致
   //     ⚠️ 本节全部用真实鼠标移动(mousemove)驱动, 不用 dispatchAction 强制重渲染。

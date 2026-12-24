@@ -224,13 +224,13 @@ node stress-test-pro.js
 
 | 套件 | 覆盖 | 基线 |
 |---|---|---|
-| `smoke-test-pro.js` | 渲染 / 交互 / 图表 / 悬停明细 / 刷新与本地服务 | **129 项** |
+| `smoke-test-pro.js` | 渲染 / 交互 / 图表 / 悬停明细 / 刷新与本地服务 | **131 项** |
 | `audit-harness-pro.js` | UI 对抗式审查 | 40 项 |
 | `audit-engine.js` | 引擎逻辑 + 独立复算 | 22 项 |
 | `stress-test-pro.js` | 160 组参数全量重算 | 5 项 |
 | `verify.py` | JS vs Python 双实现逐项比对 | ALL PASS |
 
-合计 **196 项全绿**（不含 `verify.py` 的逐项比对）。
+合计 **198 项全绿**（不含 `verify.py` 的逐项比对）。
 
 ### 两条来自实战的测试原则
 
