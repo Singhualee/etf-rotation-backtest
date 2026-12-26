@@ -1,6 +1,6 @@
 {
   "name": "etf-rotation-backtest",
-  "version": "2.0.0",
+  "version": "2.6.0",
   "private": true,
   "description": "ETF 动量轮动策略回测 — 单文件交付页 + 无头测试套件 + Python 独立实现交叉验证",
   "scripts": {

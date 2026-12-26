@@ -29,6 +29,7 @@ node --max-old-space-size=4096 stress-test-pro.js   # 压力测试（内存敏�
 - 内嵌休市表（v2.6）：`market-calendar.json` 只列周一至周五法定休市日（周末固定休市，调休上班的周末交易所不开市）；`rebuild_data.js` 同步进 `data.js` 的 `ETF_DATA.calendar`；引擎 `options.holidays`、`verify.py`、`audit-engine.js` 三处规则保持一致。每年 12 月新一年休市安排公布后更新该 JSON 并重建。
 - 测试基线（2026-12-26）：verify ALL PASS（基准 + 默认档 + 仅避险档 + 两个休市表边界合成情景对拍）；冒烟 137 / UI 对抗 40 / 引擎 36 / 压力 5，共 218 项。加断言后同步 README 基线数字。
 - 结构/交互改动后按 `需求规格说明书.md` 与 README 同步更新；`ci_check_build.py` 在 CI 校验「重建产物 == 已提交产物」（忽略构建时间戳行）。
+- 版本号同步：文档（`需求规格说明书.md` / README / AGENTS）标 v2.x 时，页面副标题的 `APP_VER`（`app-pro.html`）与 `package.json` version 一并递增；页面显示版本号用于分辨用户手里的新旧副本。
 
 ## 当前状态
 
