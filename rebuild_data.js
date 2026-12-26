@@ -150,10 +150,45 @@ function mergeDividends(embedded, detected) {
 }
 const lastOf = s => (s && s.dates.length ? s.dates[s.dates.length - 1] : '');
 
+// 内嵌休市表(market-calendar.json → data.js 的 ETF_DATA.calendar):
+// 单一可维护来源, 只列周一至周五的法定休市日(周末固定休市, 调休上班的周末交易所也不开市)。
+// 文件缺失时保留 data.js 里已有日历, 不中断行情重建; 格式非法则整体放弃(安全闸)。
+function loadCalendar() {
+  const p = path.join(DIR, 'market-calendar.json');
+  if (!fs.existsSync(p)) return null;
+  const raw = JSON.parse(fs.readFileSync(p, 'utf-8'));
+  if (!raw || !Array.isArray(raw.holidays)) throw new Error('market-calendar.json 缺少 holidays 数组');
+  const holidays = [...new Set(raw.holidays)].sort();
+  for (const d of holidays) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) throw new Error('market-calendar.json 非法日期: ' + d);
+    const day = new Date(d + 'T00:00:00Z').getUTCDay();
+    if (day === 0 || day === 6) throw new Error('market-calendar.json 不应列周末(周末固定休市): ' + d);
+  }
+  return {
+    source: raw.source || '上交所/深交所年度休市安排',
+    updated: raw.updated || '',
+    note: raw.note || '',
+    holidays,
+    sources: raw.sources || [],
+  };
+}
+
 (async () => {
   const srcPath = path.join(DIR, 'data.js');
   const { base: ETF_DATA, rest } = splitDataJs(fs.readFileSync(srcPath, 'utf-8'));
   const etfs = ETF_DATA.etfs;
+
+  // ---- 0) 内嵌休市表(来自 market-calendar.json; 变化时即使行情无新交易日也写回) ----
+  const loadedCalendar = loadCalendar();
+  const calendarChanged = !!(loadedCalendar &&
+    JSON.stringify(loadedCalendar) !== JSON.stringify(ETF_DATA.calendar || null));
+  if (loadedCalendar) {
+    ETF_DATA.calendar = loadedCalendar;
+    console.log('休市表: ' + loadedCalendar.holidays.length + ' 天, 更新于 ' + loadedCalendar.updated +
+      (calendarChanged ? ' (有更新)' : ' (无变化)'));
+  } else {
+    console.log('休市表: 未找到 market-calendar.json, 保留 data.js 内嵌日历');
+  }
   const byCode = {};
   etfs.forEach(e => { byCode[e.code] = e; });
 
@@ -240,8 +275,8 @@ const lastOf = s => (s && s.dates.length ? s.dates[s.dates.length - 1] : '');
   }
 
   // ---- 3b) 无新交易日则跳过写入(节假日/同一天重复跑时避免无谓地改动文件) ----
-  if (!summary.some(s => s.prev && s.last > s.prev) && !cmpChanged) {
-    console.log('序列无变化(最新交易日仍为 ' + endDate + '), 跳过写入 data.js。');
+  if (!summary.some(s => s.prev && s.last > s.prev) && !cmpChanged && !calendarChanged) {
+    console.log('序列与休市表均无变化(最新交易日仍为 ' + endDate + '), 跳过写入 data.js。');
     process.exit(0);
   }
 
@@ -258,5 +293,6 @@ const lastOf = s => (s && s.dates.length ? s.dates[s.dates.length - 1] : '');
 
   console.log('\n' + summary.map(s => s.code + ' ' + s.rows + '行 末日' + s.last).join('\n'));
   console.log('实盘最新交易日: ' + endDate);
+  if (calendarChanged) console.log('休市表已同步到 data.js (共 ' + ETF_DATA.calendar.holidays.length + ' 天)');
   console.log('data.js 已重写 (extended 语句原样保留)');
 })().catch(e => { console.error('\nFAILED: ' + e.message); process.exit(1); });

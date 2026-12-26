@@ -59,6 +59,121 @@ console.log('== 1. 合成数据: vol 路径切换成本口径 ==');
   }
 })();
 
+// ============ 1b. 调仓日边界: 未走完的日历末周不提前调仓; 历史周五休市短周仍顺延 ============
+console.log('== 1b. 调仓日边界(数据截断在周中 vs 历史休市短周) ==');
+(function () {
+  const wdDates = (startStr, nTradingDays) => {
+    const out = []; const d = new Date(startStr + 'T00:00:00Z');
+    while (out.length < nTradingDays) {
+      const wd = (d.getUTCDay() + 6) % 7;
+      if (wd < 5) out.push(d.toISOString().slice(0, 10));
+      d.setUTCDate(d.getUTCDate() + 1);
+    }
+    return out;
+  };
+  const mk = (dates) => [
+    { code: 'A', label: 'A', dates, closes: dates.map((_, i) => 100 * Math.pow(1.001, i)) },
+    { code: 'B', label: 'B', dates, closes: dates.map((_, i) => 100 * Math.pow(1.002, i)) },
+    { code: BOND, label: '债', dates, closes: dates.map(() => 100) },
+  ];
+  const OPT = { lookback: 2, rebalanceWeekday: 4 };
+
+  // ① 2026-01-05(周一) 起 14 个交易日: 两周完整 + 第 3 周只有周一到周四(缺周五) → 第 3 周不调仓
+  const tailThu = RotationEngine.runBacktest(mk(wdDates('2026-01-05', 14)), OPT);
+  const rebThu = tailThu.rebalances.map(r => r.date);
+  check('日历末周数据只到周四: 不在周四提前调仓',
+    JSON.stringify(rebThu) === JSON.stringify(['2026-01-09', '2026-01-16']),
+    rebThu.join(','));
+  check('未调仓的周四仍在净值序列中(持仓不变)',
+    tailThu.dates[tailThu.dates.length - 1] === '2026-01-22' && tailThu.nav.length === tailThu.dates.length,
+    tailThu.dates[tailThu.dates.length - 1]);
+
+  // ② 补上 2026-01-23(周五) 行情后: 第 3 周正常在周五调仓
+  const tailFri = RotationEngine.runBacktest(mk(wdDates('2026-01-05', 15)), OPT);
+  const rebFri = tailFri.rebalances.map(r => r.date);
+  check('补上周五行情后: 第 3 周在周五出调仓日',
+    JSON.stringify(rebFri) === JSON.stringify(['2026-01-09', '2026-01-16', '2026-01-23']),
+    rebFri.join(','));
+
+  // ③ 历史休市短周: 第 1 周缺周五(仅周一~周四), 但后面还有第 2 周 → 仍顺延到当周最后交易日周四
+  const holidayDates = wdDates('2026-01-05', 4).concat(wdDates('2026-01-12', 5));
+  const btHol = RotationEngine.runBacktest(mk(holidayDates), OPT);
+  const rebHol = btHol.rebalances.map(r => r.date);
+  check('历史周五休市短周: 仍顺延至当周最后一个交易日, 后续周在周五调仓',
+    JSON.stringify(rebHol) === JSON.stringify(['2026-01-08', '2026-01-16']),
+    rebHol.join(','));
+})();
+
+// ============ 1c. 内嵌休市表: 末周休市顺延 + 日期工具 + 与真实数据一致性 ============
+console.log('== 1c. 内嵌休市表 ==');
+(function () {
+  const HOL = (ETF_DATA.calendar && ETF_DATA.calendar.holidays) || [];
+  check('内嵌休市表非空且覆盖 2025–2027', HOL.length > 0 &&
+    HOL[0].slice(0, 4) === '2025' && HOL[HOL.length - 1].slice(0, 4) === '2027', HOL.length + '天');
+  check('休市表仅含周一至周五、无重复、已排序',
+    HOL.every((d, i) => RotationEngine.weekdayOf(d) < 5 && (i === 0 || HOL[i - 1] < d)),
+    HOL.length + '天');
+  check('休市表日期均不出现在真实行情日历中',
+    HOL.filter(d => ETF_DATA.etfs.some(e => e.dates.includes(d))).length === 0);
+
+  // 理论交易日/日期工具
+  check('latestTradingDayOnOrBefore 跳过国庆长假',
+    RotationEngine.latestTradingDayOnOrBefore('2026-10-01', HOL) === '2026-09-30',
+    RotationEngine.latestTradingDayOnOrBefore('2026-10-01', HOL));
+  check('latestTradingDayOnOrBefore 跳过春节长假',
+    RotationEngine.latestTradingDayOnOrBefore('2026-02-18', HOL) === '2026-02-13',
+    RotationEngine.latestTradingDayOnOrBefore('2026-02-18', HOL));
+  check('isTradingDay: 2027-01-01 休市 / 2026-12-25 开市',
+    RotationEngine.isTradingDay('2027-01-01', HOL) === false &&
+    RotationEngine.isTradingDay('2026-12-25', HOL) === true);
+  check('nextRebalanceDayAfter: 周五正常 → 2026-12-25; 周五元旦休市 → 取周四 2026-12-31',
+    RotationEngine.nextRebalanceDayAfter('2026-12-18', 4, HOL) === '2026-12-25' &&
+    RotationEngine.nextRebalanceDayAfter('2026-12-25', 4, HOL) === '2026-12-31',
+    RotationEngine.nextRebalanceDayAfter('2026-12-18', 4, HOL) + ' / ' +
+    RotationEngine.nextRebalanceDayAfter('2026-12-25', 4, HOL));
+
+  const wdDates = (startStr, nTradingDays) => {
+    const out = []; const d = new Date(startStr + 'T00:00:00Z');
+    while (out.length < nTradingDays) {
+      const wd = (d.getUTCDay() + 6) % 7;
+      if (wd < 5) out.push(d.toISOString().slice(0, 10));
+      d.setUTCDate(d.getUTCDate() + 1);
+    }
+    return out;
+  };
+  const mk = (dates) => [
+    { code: 'A', label: 'A', dates, closes: dates.map((_, i) => 100 * Math.pow(1.001, i)) },
+    { code: 'B', label: 'B', dates, closes: dates.map((_, i) => 100 * Math.pow(1.002, i)) },
+    { code: BOND, label: '债', dates, closes: dates.map(() => 100) },
+  ];
+  const w1 = ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18'];
+  const w2 = ['2026-12-21', '2026-12-22', '2026-12-23', '2026-12-24'];
+  const w3 = ['2026-12-28', '2026-12-29', '2026-12-30', '2026-12-31'];
+
+  // 数据到周四 12-24, 周五 12-25 正常开市 → 不在周四提前调仓
+  const btA = RotationEngine.runBacktest(mk(w1.concat(w2)), { lookback: 2, rebalanceWeekday: 4, holidays: HOL });
+  check('休市表预判(周五开市): 数据到周四不提前调仓',
+    JSON.stringify(btA.rebalances.map(r => r.date)) === JSON.stringify(['2026-12-18']),
+    btA.rebalances.map(r => r.date).join(','));
+
+  // 数据到周四 12-31, 周五 2027-01-01 休市 → 周四即当周最后交易日, 正常调仓
+  const btB = RotationEngine.runBacktest(mk(w1.concat(['2026-12-25']).concat(w3)),
+    { lookback: 2, rebalanceWeekday: 4, holidays: HOL });
+  check('休市表预判(周五元旦休市): 数据到周四 12-31 正常调仓',
+    JSON.stringify(btB.rebalances.map(r => r.date)) === JSON.stringify(['2026-12-18', '2026-12-25', '2026-12-31']),
+    btB.rebalances.map(r => r.date).join(','));
+
+  // 独立复算器(带休市表)对上面边界情景逐日净值一致
+  const OPT_H = { lookback: 2, rebalanceWeekday: 4, costRate: 0.001, volTarget: 0.18,
+    riskOff: { floor: 0, bondCode: BOND }, holidays: HOL };
+  const longDates = wdDates('2026-11-02', 44);   // 2026-11-02 ~ 2026-12-31, 满足 20 日波动率窗口
+  const btH = RotationEngine.runBacktest(mk(longDates), OPT_H);
+  const indH = independentSim(mk(longDates), OPT_H);
+  let maxDiffH = 0;
+  for (let i = 0; i < btH.nav.length; i++) maxDiffH = Math.max(maxDiffH, Math.abs(indH.nav[i] - btH.nav[i]));
+  check('独立复算器含休市表: 边界情景逐日净值一致(容差1e-9)', maxDiffH < 1e-9, 'maxDiff=' + maxDiffH.toExponential(2));
+})();
+
 // ============ 2. 真实数据不变量 ============
 console.log('== 2. 真实数据不变量(周五/25日/避险/0.1%成本/vol15%) ==');
 const OPT15 = { lookback: 25, rebalanceWeekday: 4, costRate: 0.001, riskOff: { floor: 0, bondCode: BOND }, volTarget: 0.15 };
@@ -95,6 +210,7 @@ console.log('  vol15%: 年化=' + (m15.annualized * 100).toFixed(2) + '% 回撤=
 console.log('== 3. 独立复算器 vs 引擎(真实数据) ==');
 function independentSim(etfs, opts) {
   const LB = opts.lookback, WD = opts.rebalanceWeekday, COST = opts.costRate, TV = opts.volTarget, FLOOR = opts.riskOff.floor;
+  const HOL = new Set(opts.holidays || []);
   const K = etfs.length;
   const bondK = etfs.findIndex(e => e.code === opts.riskOff.bondCode);
   // 日历
@@ -110,14 +226,40 @@ function independentSim(etfs, opts) {
   const startIdx = cal.findIndex((_, i) => own.every(o => o[i] >= LB));
   const wdOf = d => (new Date(d + 'T00:00:00Z').getUTCDay() + 6) % 7;
   const monOf = d => { const t = new Date(d + 'T00:00:00Z'); t.setUTCDate(t.getUTCDate() - ((t.getUTCDay() + 6) % 7)); return t.toISOString().slice(0, 10); };
-  // 调仓日
+  // 调仓日(含休市表: 末周目标星期已休市且行情已到当周最后交易日 → 正常调仓)
+  const addD = (ds, n) => { const t = new Date(ds + 'T00:00:00Z'); t.setUTCDate(t.getUTCDate() + n); return t.toISOString().slice(0, 10); };
+  const isTD = ds => wdOf(ds) < 5 && !HOL.has(ds);
+  const weekRebDay = (mon) => {
+    let last = null;
+    for (let o = 0; o < 5; o++) {
+      const dd = addD(mon, o);
+      if (!isTD(dd)) continue;
+      last = dd;
+      if (wdOf(dd) >= WD) return dd;
+    }
+    return last;
+  };
   const reb = new Set(); let wk = null, days = [];
-  const flush = () => { if (wk === null) return; let p = days.find(i => wdOf(cal[i]) >= WD); if (p === undefined) p = days[days.length - 1]; reb.add(p); };
-  for (let i = startIdx; i < cal.length; i++) { const w = monOf(cal[i]); if (w !== wk) { flush(); wk = w; days = []; } days.push(i); }
-  flush();
+  const flush = (isFinalWeek) => {
+    if (wk === null) return;
+    let p = days.find(i => wdOf(cal[i]) >= WD);
+    if (p === undefined) {
+      if (isFinalWeek) {
+        const cand = weekRebDay(wk);
+        if (!cand || cand > cal[days[days.length - 1]]) return;
+        p = days.find(ix => cal[ix] === cand);
+        if (p === undefined) p = days[days.length - 1];
+      } else {
+        p = days[days.length - 1];
+      }
+    }
+    reb.add(p);
+  };
+  for (let i = startIdx; i < cal.length; i++) { const w = monOf(cal[i]); if (w !== wk) { flush(false); wk = w; days = []; } days.push(i); }
+  flush(true);
   const firstReb = cal.findIndex((d, i) => i >= startIdx && reb.has(i));
   const mom = (i, k) => own[k][i] < LB ? null : etfs[k].closes[own[k][i]] / etfs[k].closes[own[k][i] - LB] - 1;
-  const vol20 = (i, k) => { const rs = []; for (let j = i - 19; j <= i; j++) { if (ff[k][j - 1] === null || ff[k][j] === null) return null; rs.push(ff[k][j] / ff[k][j - 1] - 1); } const m = rs.reduce((a, b) => a + b, 0) / rs.length; return Math.sqrt(rs.reduce((a, b) => a + (b - m) * (b - m), 0) / (rs.length - 1)) * Math.sqrt(252); };
+  const vol20 = (i, k) => { if (i - 19 < 0) return null; const rs = []; for (let j = i - 19; j <= i; j++) { if (ff[k][j - 1] == null || ff[k][j] == null) return null; rs.push(ff[k][j] / ff[k][j - 1] - 1); } const m = rs.reduce((a, b) => a + b, 0) / rs.length; return Math.sqrt(rs.reduce((a, b) => a + (b - m) * (b - m), 0) / (rs.length - 1)) * Math.sqrt(252); };
   let held = null, w = null, nav = 1;
   const out = { dates: [], nav: [], primaryW: [], rebDays: new Set() };
   for (let i = firstReb; i < cal.length; i++) {

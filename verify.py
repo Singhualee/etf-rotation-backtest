@@ -7,7 +7,9 @@
      与"仅避险不开波动率目标"档位 —— 两条路径都独立复算, 逐日净值/持仓/调仓/指标对拍
 
 规则要点:
-  - 每周固定调仓日(默认周五, 休市顺延当周首个 >= 该星期 的交易日; 若当周没有则提前至当周最后交易日)
+  - 每周固定调仓日(默认周五, 休市顺延当周首个 >= 该星期 的交易日; 历史短周若当周没有则提前至当周最后交易日;
+    日历末周结合内嵌休市表(ETF_DATA.calendar.holidays): 若目标星期及之后本周仍开市则本周不提前调仓,
+    若目标星期已休市(如周五休市)且行情已走到当周最后交易日, 则当周最后交易日即调仓日)
   - 调仓日收盘比较各 ETF 过去 lookback 个自身交易日涨幅, 切换到最强者
   - 并列处理: 最大值不严格大于当前持仓动量时保持原持仓
   - 绝对动量避险: 最强动量 < floor 时目标改为国债; 此时避险目标无条件切换(不受并列保持限制)
@@ -45,11 +47,13 @@ def run(bt_data, opts=None):
     RISK_OFF = opts.get("riskOff")
     VT = opts.get("volTarget", 0.0)
     VLB = opts.get("volLookback", 20)
+    HOLIDAYS = set(opts.get("holidays") or [])   # 周一至周五的法定休市日(周末固定休市)
 
     etfs = bt_data["etfs"]
     K = len(etfs)
     calendar = sorted({d for e in etfs for d in e["dates"]})
     n = len(calendar)
+    date_to_idx = {d: i for i, d in enumerate(calendar)}
 
     ffill = [[None] * n for _ in range(K)]
     own_idx = [[-1] * n for _ in range(K)]
@@ -70,11 +74,26 @@ def run(bt_data, opts=None):
     start = next(i for i in range(n)
                  if all(own_idx[k][i] >= LB for k in range(K)))
 
-    # 调仓日: 与 engine.js 完全一致的"当周首个 weekday >= WD 的交易日; 否则当周最后交易日"
+    # 调仓日: 与 engine.js 完全一致
+    # "当周首个 weekday >= WD 的交易日; 否则: 历史短周取当周最后交易日;
+    #  日历末周结合休市表: 目标星期之后仍开市 → 不调仓; 目标星期已休市且已到当周最后交易日 → 调仓"
     reb = set()
     cur_wk, wk_days = None, []
 
-    def flush_week():
+    def week_rebalance_day(monday_date):
+        """该自然周理论调仓日: 首个 weekday >= WD 的交易日; 若之后全休市 → 当周最后交易日"""
+        last_td = None
+        for off in range(5):
+            dd = monday_date + dt.timedelta(days=off)
+            ds = dd.isoformat()
+            if dd.weekday() >= 5 or ds in HOLIDAYS:
+                continue
+            last_td = ds
+            if dd.weekday() >= WD:
+                return ds
+        return last_td
+
+    def flush_week(is_final_week):
         if cur_wk is None:
             return
         pick = None
@@ -83,16 +102,22 @@ def run(bt_data, opts=None):
                 pick = ix
                 break
         if pick is None:
-            pick = wk_days[-1]
+            if is_final_week:
+                cand = week_rebalance_day(cur_wk)
+                if cand is None or cand > calendar[wk_days[-1]]:
+                    return
+                pick = date_to_idx.get(cand, wk_days[-1])
+            else:
+                pick = wk_days[-1]
         reb.add(pick)
 
     for i in range(start, n):
         wk = monday_of(dt.date.fromisoformat(calendar[i]))
         if wk != cur_wk:
-            flush_week()
+            flush_week(False)
             cur_wk, wk_days = wk, []
         wk_days.append(i)
-    flush_week()
+    flush_week(True)
 
     first_reb = next(i for i in range(start, n) if i in reb)
 
@@ -374,9 +399,18 @@ def main():
         cmp(k, py["metrics"][k], js["metrics"][k], tol=1e-9)
 
     # ---- 额外情景: 避险 / 波动率目标 / 成本 两条路径的独立复算对拍 ----
+    # calendarScenarios 为内置休市表边界的小型合成数据(自带 etfs), 同样逐项对拍
+    scenario_items = []
     for name, sc in (js.get("scenarios") or {}).items():
-        print(f"== 情景 {name} (options={json.dumps(sc.get('options', {}), ensure_ascii=False)}) ==")
-        ps = run(data, sc.get("options"))
+        scenario_items.append((name, sc, data))
+    for name, sc in (js.get("calendarScenarios") or {}).items():
+        scenario_items.append((name, sc, {"etfs": sc.get("etfs")}))
+    for name, sc, sc_data in scenario_items:
+        opt_disp = dict(sc.get("options") or {})
+        if isinstance(opt_disp.get("holidays"), list):
+            opt_disp["holidays"] = f"<内嵌休市表 {len(opt_disp['holidays'])} 天>"
+        print(f"== 情景 {name} (options={json.dumps(opt_disp, ensure_ascii=False)}) ==")
+        ps = run(sc_data, sc.get("options"))
         for k in ("firstDate", "lastDate", "nDays"):
             eq(k, ps[k], sc[k])
         if len(ps["nav"]) != len(sc["nav"]):
@@ -404,10 +438,13 @@ def main():
         ok = ok and good
         print(f"  {'PASS' if good else 'FAIL'}  每期调仓决策(含 riskOff 标记)完全一致 (共{len(pr_rb)}条 / py {len(js_rb)}条)")
         # 独立规则校验: 调仓日全部动量<0 时, 调仓后必须持有国债(避险不受并列保持限制)
+        if "expectRebalanceDates" in sc:
+            got_dates = [r["date"] for r in pr_rb]
+            eq("调仓日序列符合休市表边界预期", got_dates, sc["expectRebalanceDates"])
         opts = sc.get("options", {})
         ro = opts.get("riskOff")
         if ro:
-            codes = [e["code"] for e in data["etfs"]]
+            codes = [e["code"] for e in sc_data["etfs"]]
             bond_i = codes.index(ro["bondCode"])
             neg = [r for r in pr_rb
                    if r["momenta"] and all(v is not None and v < ro.get("floor", 0) for v in r["momenta"].values())]

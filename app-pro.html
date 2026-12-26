@@ -80,8 +80,12 @@ tr.hl td{font-weight:700}
     <label class="sub" style="display:inline-flex;align-items:center;gap:5px;margin-top:6px;cursor:pointer" title="打开页面时若发现数据已落后于最近交易日, 自动在后台更新一次; 同一天只尝试一次, 失败不影响使用, 且不会改动本地文件">
       <input type="checkbox" id="autoRefreshChk">打开时自动更新数据
     </label>
-    <div class="sub" id="refreshStatus" style="max-width:340px;margin-top:4px"></div>
   </div>
+</div>
+<!-- 状态/休市提示独立成行: 与上方"回测区间"说明之间留一行空白, 行高放宽避免多行文字挤在一起 -->
+<div id="topNote" style="margin-top:14px;text-align:right;line-height:1.85">
+  <div class="sub" id="refreshStatus" style="margin-top:0"></div>
+  <div class="sub" id="calendarNote" style="margin-top:2px;cursor:help"></div>
 </div>
 
 <div class="card">
@@ -179,6 +183,7 @@ tr.hl td{font-weight:700}
   5) 等权 5% 带宽再平衡 = 期初各 25% 买入后持有，任一 ETF 权重偏离超过 5 个百分点（&lt;20% 或 &gt;30%）时当日收盘再平衡回等权。<br>
   5b) 标普500ETF 513500 为<b>纯对比基准</b>：仅按前复权收盘价买入持有，不参与动量排名、调仓、交易成本与等权组合，也不参与回测起点判定。其数据自 2014-01-15 起（含份额折算，采用前复权），长历史模式下该曲线晚于策略起点开始；年度收益图 2013 年无数据，2014 年从其首个可得日起算。<br>
   6) 数据（<span id="dataNote"></span>）：510300/511260 用不复权日线+分红表按<b>标准等比前复权</b>重建（除息日因子仅作用于之前日期，分红不会被计成当日下跌），分红表经 Wind 月度锚点核对；513100 保留前复权序列（历史含份额折算处理）。刷新时通过"不复权与前复权差值步进"自动识别新分红、经除息日跌幅校验后并入分红表。回测区间由四只 ETF 数据齐备日（518850 上市后满 20 个交易日）决定。<br>
+  6b) <b>内嵌休市表</b>：<code>ETF_DATA.calendar</code> 记录上交所/深交所年度休市安排（<span id="calNote"></span>，维护文件 <code>market-calendar.json</code>；周末固定休市，调休上班的周末交易所也不开市）。用于：① 数据只走到周中时预判目标调仓日是否休市——周五休市则周四即当周最后交易日、正常出信号，周五开市则等周五行情，不提前；② 打开时自动更新判断"最近交易日"时跳过节假日，不在休市日误判落后；③ 页眉显示当前最近交易日与下一调仓日（含休市顺延/当周最后交易日提示）。<br>
   7) 数据保存分三层：① 点击"刷新数据"成功后自动存入浏览器本地缓存（localStorage，固定约 350KB，每次覆盖不累积），下次打开自动加载；② 写回本地文件——用 Safari 等不支持文件写权限接口的浏览器时，双击项目里的"启动Pro.command"启动本机小服务（仅监听 127.0.0.1），此后每次刷新（含打开时自动更新）都会直接写回本地网页文件，旧文件自动备份到 .backup/；用 Chrome/Edge 直接打开网页文件时，点"保存到本地"首次选择本网页文件并授权后，之后每次刷新会自动写回该文件；③ 都不支持的环境会自动下载一份嵌入了最新数据的网页副本，用它替换旧文件即可永久保存。<br>
   8) 本结果仅为历史数据回放，不构成任何投资建议。
 </div>
@@ -253,6 +258,7 @@ function stratOpts(){
     riskOff: document.getElementById('riskOffChk').checked ? {floor:0, bondCode:'511260'} : null,
     costRate: +document.getElementById('costSel').value,
     compare: ETF_DATA.compare || null,   // 纯对比基准, 引擎不会让它参与排名/调仓/成本
+    holidays: (ETF_DATA.calendar && ETF_DATA.calendar.holidays) || [],   // 内嵌休市表(周一至周五法定休市日)
   };
 }
 function stratTag(){
@@ -369,6 +375,7 @@ function updateSubtitle(){
     '（' + bt.dates.length + ' 个交易日）· 调仓 ' + bt.rebCount + ' 次（含建仓）· 数据截至 ' + dataEndDate() +
     ' · 策略 ' + stratTag() +
     ' · 网页版本 ' + APP_VER;
+  updateCalendarNote();
 }
 updateSubtitle();
 document.getElementById('dataNote').textContent = ETF_DATA.meta.source + '，抓取于 ' + ETF_DATA.meta.fetchedAt;
@@ -384,14 +391,48 @@ function todayStr(){
 }
 
 // ---- 打开时自动更新: 新鲜度判断 ----
-// 理论最近交易日: 工作日 15:05(ETF 收盘后当日日线才生成)之后才算当天, 否则回退到前一个工作日。
-// 不含节假日日历 —— 节假日最多多刷一次(约1.8s), 由"当天只自动尝试一次"兜底, 不值得引入日历维护成本。
+// 理论最近交易日: 交易日 15:05(ETF 收盘后当日日线才生成)之后才算当天, 否则回退;
+// 结合内嵌休市表跳过法定节假日(周末固定休市), 未收录年份按"工作日即交易日"兜底。
 function latestExpectedTradingDay(){
   if(window.__wbExpectedTradingDay) return window.__wbExpectedTradingDay;   // 测试钩子: 注入期望交易日
-  var d=new Date(), wd=d.getDay(), mins=d.getHours()*60+d.getMinutes();
-  if(wd>=1 && wd<=5 && mins < 15*60+5) d.setDate(d.getDate()-1);
-  while(d.getDay()===0 || d.getDay()===6) d.setDate(d.getDate()-1);
-  return d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2);
+  var d = window.__wbNow ? new Date(window.__wbNow) : new Date();           // 测试钩子: 注入当前时刻
+  var mins = d.getHours()*60 + d.getMinutes();
+  if(mins < 15*60+5) d.setDate(d.getDate()-1);   // 当天盘后数据尚未生成 → 从前一自然日开始找最近交易日
+  var ds = d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2);
+  return RotationEngine.latestTradingDayOnOrBefore(ds, (ETF_DATA.calendar && ETF_DATA.calendar.holidays) || []);
+}
+function wdName(w){ return ['周一','周二','周三','周四','周五'][w]; }
+function calendarHolidays(){ return (ETF_DATA.calendar && ETF_DATA.calendar.holidays) || []; }
+function calendarCoverageText(){
+  var hs = calendarHolidays();
+  if(!hs.length) return '未内嵌';
+  var y0 = hs[0].slice(0,4), y1 = hs[hs.length-1].slice(0,4);
+  return (y0 === y1 ? y0 : y0 + '–' + y1);
+}
+function updateCalendarNote(){
+  var el = document.getElementById('calendarNote');
+  if(!el) return;
+  var meta = ETF_DATA.calendar || {}, hs = calendarHolidays();
+  var wd = +document.getElementById('wdSel').value;
+  var latest = latestExpectedTradingDay();
+  var parts = ['当前最近交易日 ' + latest];
+  var next = RotationEngine.nextRebalanceDayAfter(dataEndDate(), wd, hs);
+  if(next){
+    var candWd = RotationEngine.weekdayOf(next), targetWd = wdName(wd);
+    var tip = '';
+    if(candWd > wd) tip = '（' + targetWd + '休市，顺延至' + wdName(candWd) + '）';
+    else if(candWd < wd) tip = '（' + targetWd + '休市，取当周最后交易日' + wdName(candWd) + '）';
+    parts.push('下一调仓日 ' + next + '（' + wdName(candWd) + '）' + tip);
+  }
+  parts.push('休市表 ' + calendarCoverageText() + (meta.updated ? '（更新 ' + meta.updated + '）' : ''));
+  el.textContent = parts.join(' · ');
+  el.title = (meta.source || '内嵌休市表') + (meta.note ? '｜' + meta.note : '') +
+    (meta.sources && meta.sources.length
+      ? '｜来源: ' + meta.sources.map(function(x){ return x.year + ' ' + x.doc; }).join('；')
+      : '');
+  document.getElementById('calNote').textContent =
+    (meta.source || '年度休市安排') + '，覆盖 ' + calendarCoverageText() +
+    (meta.updated ? '，更新于 ' + meta.updated : '') + '，共 ' + hs.length + ' 个工作日休市日';
 }
 function autoRefreshPref(){
   try{ return localStorage.getItem(AUTO_KEY)!=='0'; }catch(e){ return true; }
@@ -627,6 +668,7 @@ function buildUpdatedHtml(){
       return m;
     })(),
     compare: ETF_DATA.compare || null,
+    calendar: ETF_DATA.calendar || null,
     etfs: etfs.map(function(e){ return {code:e.code,label:e.label,symbol:e.symbol,dates:e.dates,closes:e.closes}; })
   };
   var idx = DATA_SCRIPT_TEXT.indexOf('var ETF_DATA');
@@ -1064,7 +1106,7 @@ function updateStrategyNote(){
   var cost=+document.getElementById('costSel').value;
   var vol=+document.getElementById('volSel').value;
   document.getElementById('stratNote').innerHTML =
-    '策略：每<b>'+wd+'</b>（休市则顺延至当周下一交易日；若当周已无则提前至当周最后交易日，每周恰好调仓一次）收盘比较四只 ETF 过去 <b>'+
+    '策略：每<b>'+wd+'</b>（休市则顺延至当周下一交易日；若当周已无则提前至当周最后交易日；数据尚未走到该星期的本周内不提前出信号）收盘比较四只 ETF 过去 <b>'+
     document.getElementById('lbSel').value+'</b> 个交易日涨幅，持有最强者；并列时保持原持仓（避险触发时不受此限，直接转国债）；数据不足者不参与比较。'+
     '避险规则<b>'+(ro?'开启':'关闭')+'</b>'+(ro?(vol>0?'（波动率目标开启时固定开启，国债同时作为仓位补足资产）：':'：')+'最强动量 &lt; 0 时，全仓转入 511260 十年国债ETF。':'。')+
     (vol>0

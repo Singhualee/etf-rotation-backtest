@@ -14,7 +14,8 @@ const __proSetup = new Function('fs', 'dir',
   'return { RotationEngine: RotationEngine, ETF_DATA: ETF_DATA };');
 const { RotationEngine, ETF_DATA } = __proSetup(fs, __dirname);
 // 注意: 此处必须与网页默认档位一致(volSel 默认 18%, 自 Pro v1.2 起; 早期误记为 15%)
-const PRO_OPTS = {lookback:25, rebalanceWeekday:4, volTarget:0.18, costRate:0.001, riskOff:{floor:0, bondCode:'511260'}};
+const PRO_OPTS = {lookback:25, rebalanceWeekday:4, volTarget:0.18, costRate:0.001, riskOff:{floor:0, bondCode:'511260'},
+  holidays: (ETF_DATA.calendar && ETF_DATA.calendar.holidays) || []};
 const EXPbt = RotationEngine.runBacktest(ETF_DATA.etfs, PRO_OPTS);
 const EXPm = RotationEngine.computeMetrics(EXPbt, {rf:0.02});
 const fmtLocalDate = d => d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
@@ -638,6 +639,41 @@ setTimeout(async () => {
     return /^\d{4}-\d{2}-\d{2}$/.test(s) && day !== 0 && day !== 6 && s <= new Date().toISOString().slice(0, 10);
   })(), dom.window.__rotationAuto.latestExpected());
 
+  // 15a. 内嵌休市表: 页面数据/展示/最近交易日判断/保存副本保留
+  check('页面内嵌休市表: 2025–2027 共 55 天, 仅工作日且已排序', (() => {
+    const cal = dom.window.ETF_DATA.calendar;
+    if (!cal || !Array.isArray(cal.holidays)) return false;
+    const hs = cal.holidays;
+    return hs.length === 55 && hs[0] === '2025-01-01' && hs[hs.length - 1] === '2027-10-07'
+      && hs.every((d, i) => new Date(d + 'T00:00:00Z').getUTCDay() !== 0
+        && new Date(d + 'T00:00:00Z').getUTCDay() !== 6 && (i === 0 || hs[i - 1] < d))
+      && !!cal.updated && !!cal.source;
+  })(), JSON.stringify(dom.window.ETF_DATA.calendar && dom.window.ETF_DATA.calendar.holidays.slice(0, 3)));
+  check('页眉显示当前最近交易日 / 下一调仓日 / 休市表覆盖范围',
+    (() => {
+      const t = document.getElementById('calendarNote').textContent;
+      const expNext = RotationEngine.nextRebalanceDayAfter(EXPmockEnd, 4, ETF_DATA.calendar.holidays);
+      return t.includes('当前最近交易日 ') && t.includes('下一调仓日 ' + expNext) && t.includes('休市表 2025–2027');
+    })(), document.getElementById('calendarNote').textContent);
+  check('页脚说明显示休市表来源/天数', document.getElementById('calNote').textContent.includes('共 55 个工作日休市日')
+    && document.getElementById('calNote').textContent.includes('2025–2027'), document.getElementById('calNote').textContent);
+  check('latestExpected 结合休市表: 国庆/元旦休市日回退到最近交易日; 交易日 15:05 前回退', (() => {
+    const w = dom.window, old = w.__wbNow;
+    try {
+      const probe = [];
+      [['2026-10-01T16:00:00', '2026-09-30'], ['2027-01-01T16:00:00', '2026-12-31'],
+       ['2026-12-25T14:00:00', '2026-12-24'], ['2026-12-25T16:00:00', '2026-12-25']]
+        .forEach(([now, exp]) => { w.__wbNow = now; probe.push(w.__rotationAuto.latestExpected() === exp); });
+      return probe.every(Boolean);
+    } finally { w.__wbNow = old; }
+  })());
+  check('引擎休市表工具: 周五元旦休市时下一调仓日取当周最后交易日(周四 12-31)', (() => {
+    const eng = dom.window.RotationEngine, hol = dom.window.ETF_DATA.calendar.holidays;
+    return eng.nextRebalanceDayAfter('2026-12-25', 4, hol) === '2026-12-31'
+      && eng.nextRebalanceDayAfter('2026-12-18', 4, hol) === '2026-12-25'
+      && eng.isTradingDay('2027-01-01', hol) === false && eng.isTradingDay('2026-12-25', hol) === true;
+  })());
+
   // 15b. 过期对比基准的守卫与自愈
   // 旧版刷新不抓 513500(或抓到后写进旧缓存): 缓存里 compare 停在 2026-10-19, 而轮动数据已到 EXPmockEnd。
   // 规则: 这种落后超过容忍天数的缓存基准必须拒绝采用(用内嵌版本), 并让 shouldAutoRefresh() 判定为
@@ -1075,6 +1111,7 @@ setTimeout(async () => {
       const savedAfterAuto = fs.readFileSync(srvTarget, 'utf8');
       check('本地服务模式: 自动更新写入的文件含最新末日' + EXPmockEnd, savedAfterAuto.includes('"endDate":"' + EXPmockEnd + '"') && savedAfterAuto !== html,
         'endDate=' + (savedAfterAuto.match(/"endDate":"([^"]+)"/) || [])[1]);
+      check('本地服务模式: 写回文件仍保留内嵌休市表', savedAfterAuto.includes('"calendar":') && savedAfterAuto.includes('"holidays":'));
       let bakList = fs.existsSync(pathLib.join(srvDir, '.backup')) ? fs.readdirSync(pathLib.join(srvDir, '.backup')) : [];
       check('本地服务模式: 写回前已备份原文件且内容无损', bakList.length === 1 && fs.readFileSync(pathLib.join(srvDir, '.backup', bakList[0]), 'utf8') === html, bakList.join(','));
       dL.getElementById('btnSave').onclick();

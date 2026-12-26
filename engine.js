@@ -1,6 +1,9 @@
 // engine.js — ETF 动量轮动回测引擎（纯函数，无 DOM 依赖，浏览器与 Node 通用）
-// 策略: 每周五(休市则顺延当周最后交易日)收盘, 比较四只ETF过去20个交易日涨幅, 全仓切换到涨幅最大者
+// 策略: 每周五收盘(周五休市则顺延当周最后交易日; 数据尚未走到周五的"未完成末周"不提前调仓),
+//       比较四只ETF过去20个交易日涨幅, 全仓切换到涨幅最大者
 // 假设: 信号与成交同用当日收盘价(无前视偏差), 无手续费/滑点, 前复权价格
+// 休市表: options.holidays = ['YYYY-MM-DD', ...](周一至周五的法定休市日; 周末固定休市),
+//         用于预判数据末周（行情只走到周中）目标调仓日是否休市, 以及页面交易日/调仓日展示
 (function (global) {
   'use strict';
 
@@ -15,6 +18,66 @@
   function weekdayOf(dateStr) {
     var d = new Date(dateStr + 'T00:00:00Z');
     return (d.getUTCDay() + 6) % 7;
+  }
+
+  // ---- 休市表工具（周末固定休市；holidays 仅列周一至周五的法定休市日）----
+  function addDays(dateStr, n) {
+    var d = new Date(dateStr + 'T00:00:00Z');
+    d.setUTCDate(d.getUTCDate() + n);
+    return d.toISOString().slice(0, 10);
+  }
+  function makeHolidaySet(holidays) {
+    var set = {};
+    if (!holidays) return set;
+    if (Array.isArray(holidays)) {
+      for (var i = 0; i < holidays.length; i++) if (holidays[i]) set[holidays[i]] = true;
+    } else if (typeof holidays === 'object') {
+      for (var k in holidays) if (Object.prototype.hasOwnProperty.call(holidays, k) && holidays[k]) set[k] = true;
+    }
+    return set;
+  }
+  function isTradingDayStr(dateStr, holSet) {
+    return weekdayOf(dateStr) < 5 && !holSet[dateStr];
+  }
+  function isTradingDay(dateStr, holidays) {
+    return isTradingDayStr(dateStr, makeHolidaySet(holidays));
+  }
+  // 某日（含）之前最近的交易日；未收录年份的假日未知，按"工作日即交易日"兜底
+  function latestTradingDayOnOrBefore(dateStr, holidays) {
+    var holSet = makeHolidaySet(holidays), d = dateStr;
+    for (var i = 0; i < 60; i++) {
+      if (isTradingDayStr(d, holSet)) return d;
+      d = addDays(d, -1);
+    }
+    return dateStr;
+  }
+  function nextTradingDayOnOrAfter(dateStr, holidays) {
+    var holSet = makeHolidaySet(holidays), d = dateStr;
+    for (var i = 0; i < 60; i++) {
+      if (isTradingDayStr(d, holSet)) return d;
+      d = addDays(d, 1);
+    }
+    return dateStr;
+  }
+  // 该自然周的理论调仓日：首个 weekday >= wd 的交易日；若周内该星期之后均休市 → 当周最后交易日
+  function rebalanceDayOfWeek(mondayStr, wd, holidays) {
+    var holSet = makeHolidaySet(holidays), lastTrading = null;
+    for (var i = 0; i < 5; i++) {
+      var d = addDays(mondayStr, i);
+      if (!isTradingDayStr(d, holSet)) continue;
+      lastTrading = d;
+      if (weekdayOf(d) >= wd) return d;
+    }
+    return lastTrading;
+  }
+  // 严格晚于 dateStr 的下一个调仓日（页面展示"下一调仓日"用）
+  function nextRebalanceDayAfter(dateStr, wd, holidays) {
+    var startMon = mondayOf(dateStr);
+    for (var w = 0; w < 12; w++) {
+      var cand = rebalanceDayOfWeek(addDays(startMon, w * 7), wd, holidays);
+      if (cand && cand > dateStr) return cand;
+    }
+    return null;
   }
 
   function runBacktest(etfs, options) {
@@ -67,28 +130,50 @@
     // 5. 调仓日: 每个自然周(周一起)调仓一次, 且只在 >= 起点的日期上
     //    rebalanceWeekday: 0=周一 ... 4=周五(默认)
     //    规则: 取当周首个 weekday >= X 的交易日(休市顺延);
-    //          若当周 X 之后已无交易日, 提前至当周最后一个交易日(保证每周恰好调仓一次)
+    //          若当周 X 之后已无交易日:
+    //            · 该周之后还有交易日(历史周五休市的短周) → 提前至当周最后一个交易日
+    //            · 该周已是日历最后一周(数据只走到周中, 如周三/周四晚间刷新) → 不调仓,
+    //              等该周 X 的行情出现后再出信号, 避免把未走完的当前周误当调仓日
     //    注: X=4(周五) 时等价于旧规则"当周最后一个交易日", 与已验证基线完全一致
     var wd = options.rebalanceWeekday === undefined ? 4 : options.rebalanceWeekday;
     if (wd < 0 || wd > 4) throw new Error('rebalanceWeekday 必须在 0(周一)~4(周五) 之间');
+    var holidaySet = makeHolidaySet(options.holidays);
     var rebSet = {};
     var curWk = null, wkDays = [];
-    function flushWeek() {
+    function flushWeek(isFinalWeek) {
       if (curWk === null) return;
       var pick = -1;
       for (var j = 0; j < wkDays.length; j++) {
         if (weekdayOf(calendar[wkDays[j]]) >= wd) { pick = wkDays[j]; break; }
       }
-      if (pick < 0) pick = wkDays[wkDays.length - 1];
+      if (pick < 0) {
+        if (isFinalWeek) {
+          // 数据只走到日历末周: 若休市表表明目标星期及之后本周已无交易日(如周五休市),
+          // 则当周最后交易日已是合法调仓日(且行情已到该日), 正常调仓; 否则说明行情还没
+          // 走到调仓日(如周三/周四晚, 周五仍开市), 本周不提前出信号。
+          var cand = rebalanceDayOfWeek(curWk, wd, holidaySet);
+          if (!cand) return;
+          var lastActual = calendar[wkDays[wkDays.length - 1]];
+          if (cand > lastActual) return;   // 理论调仓日尚未到来 → 等待
+          var pickIdx = -1;
+          for (var j2 = 0; j2 < wkDays.length; j2++) {
+            if (calendar[wkDays[j2]] === cand) { pickIdx = wkDays[j2]; break; }
+          }
+          if (pickIdx < 0) pickIdx = wkDays[wkDays.length - 1];  // 防御: 数据缺该日时退回末交易日
+          pick = pickIdx;
+        } else {
+          pick = wkDays[wkDays.length - 1];
+        }
+      }
       rebSet[pick] = true;
     }
     for (var i3 = 0; i3 < n; i3++) {
       if (calendar[i3] < calendar[startIdx]) continue;
       var wk = mondayOf(calendar[i3]);
-      if (wk !== curWk) { flushWeek(); curWk = wk; wkDays = []; }
+      if (wk !== curWk) { flushWeek(false); curWk = wk; wkDays = []; }
       wkDays.push(i3);
     }
-    flushWeek();
+    flushWeek(true);
 
     // 6. 找到首个调仓日(回测从该日开始, 净值起点=1)
     var firstRebIdx = -1;
@@ -424,5 +509,11 @@
     yearlyReturns: yearlyReturns,
     mondayOf: mondayOf,
     weekdayOf: weekdayOf,
+    addDays: addDays,
+    isTradingDay: isTradingDay,
+    latestTradingDayOnOrBefore: latestTradingDayOnOrBefore,
+    nextTradingDayOnOrAfter: nextTradingDayOnOrAfter,
+    rebalanceDayOfWeek: rebalanceDayOfWeek,
+    nextRebalanceDayAfter: nextRebalanceDayAfter,
   };
 })(typeof window !== 'undefined' ? window : globalThis);
